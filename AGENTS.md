@@ -252,6 +252,16 @@
 | 同步报 operation-specific 后一直失败、疑似额度 | 除了 blob 金钥对不上（第四轮），还有几条放大/误判：① 拉取把本机 uploaded 的 blob 降级成 remote → 同一轮又重传（KV 写翻倍）；② 内联阈值 256 KiB（明文）> 服务端行上限 256 KiB（base64 密文），约 190KB 的卡片页会 413 且 outbox 清不掉 → **每次同步永久失败**；③ 批量推送中途 413 → 前面的已落库但响应无 accepted → 整批重推 + 冲突副本放大；④ refresh token 失败时断网/429 也清 token，看起来像账号坏了；⑤ Cloudflare 额度错误页无 CORS → 浏览器只看到 TypeError，被当成「连不上」 | ① 拉取保留 uploaded 状态；② BLOB_INLINE_LIMIT 降到 180 KiB；③ push 进循环前整批校验 size/ciphertext，超限整批不写；④ 只有 400/401 才清 token；⑤ worker 把额度/资源类异常回 503 backend_quota，前端按 status/code 翻成「等额度恢复/限流」，真 500 明说「不是你的密码或资料问题」。另：同步互斥 + 手动「立即同步」4 秒冷却，避免连点并发推送。 |
 | 云端 blob 越同步越多 KV 写 | 拉取降级 + migrateBlobKeys 把 remote 也当待修；孤儿 blobState 每次同步固定 GET 一次 | 见上；migrate 先过滤再限次；ensureBlobLocal 先查记录、记录没了就删 blobState；getBlob 失败当 pending 不炸整次同步。 |
 
+### 第六轮使用者实测回報後補上的坑（2026-10-18 第四批：上下文/压缩/iOS黑屏/PNG）
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| **上下文设 10k 详情显示负数；设 100k 只显示 5 万** | 预算 = contextLength − maxTokens − reserve，默认 maxTokens=16000：10k 上下文必然负数；100k 时被扣掉「最大回复长度」后剩余预算（如 49.5k）被当成「模型能接受的大小」显示。使用者定稿：**上下文计算不做减法** | assemble/buildAssembly/环形百分比/压缩阈值全部改成 `budget = contextLength`；详情显示「used / 模型上下文（%）」。模型配置里当 **maxTokens > contextLength** 时显示红字提醒 + 保存时 toast（只提示不拦）。 |
+| **压缩阈值设 50%，56% 却只压 1 对、压完 54%** | 目标写死 75%：56% 已经低于 75%，压 1 对就满足「≤目标」；而且触发分支允许 1 对单独成组，违反「攒够 N 对」 | `summaryTargetPercent = max(10, min(75, trigger−15))`（默认 90→75 不变；50→35）；**所有路径**强制凑满 N 对才压、不足留到下一轮；单轮上限 6→12 对。 |
+| **iOS 桌面 PWA 玩久黑屏 1~2 秒，正在生成的回复被吞** | 长时间大资料量下 WebKit WebProcess 被系统回收（黑屏后自动重载）；串流内容只存在内存 draft，重载就没了；每 24ms 全量 setState + 一次渲染整条历史也加剧压力 | ① 串流中每 ~1.2s 把半条回复写进 `chat.vars.__partialReply`，重载后 `openChat/openCard` 自动补成一条 incomplete 讯息（内容不丢）；② draft UI 更新节流到 80ms；③ 聊天页一次只渲染最近 60 条气泡，往上可「载入更早」。 |
+| 导出只有 ZIP，没有 PNG 卡 | `stCard.ts` 只有酒馆 PNG 读写、导出 UI 没接 | 新增「本应用完整 PNG」：同一张图写标准 `chara`（外部工具可读）+ 私有 `dsh_card`（整包 zip base64，含互动页/世界书）；封面不是 PNG 时用 1×1 透明图垫底；导入优先读私有块。卡片列表「导出」→ 选 ZIP / PNG。 |
+| 用户界面出现给开发者看的说明 | 旧文档残留 | 删除 CardEditor「实际注入顺序」里的「主人公设定/前情提要**不注入**」括注；清掉设置页/MOD 文案里的 markdown 星号。 |
+
 ## 7. 数据模型与关键规则
 
 - `messages` 是**树**（`parentId` + `chats.currentLeafId`）：重新生成 = 挂第二个孩子，回溯 = 把 currentLeafId 指回历史节点。
@@ -292,7 +302,8 @@
   ② **上下文占用 ≥ `settings.summaryTriggerPercent`**（默认 90，可设 50–92）。
 - **压哪几对 / 怎么分组**：纯函数 `assembler/summaryPlan.ts` 的 `planSummaryGroups()`（有单测）。
   没到阈值时只压窗口外的、且**攒够 `summaryBatchPairs` 对才动手**（余数留到下一轮）；达到阈值时从最老的开始压，
-  压到约 `SUMMARY_TARGET_PERCENT`（75%）停手，一次最多 `SUMMARY_MAX_PAIRS_PER_RUN`（6）对。
+  压到 `max(10, min(75, 触发阈值−15))` 停手（默认 90→75，自訂 50→35），一次最多 `SUMMARY_MAX_PAIRS_PER_RUN`（12）对。
+  **所有路径都严格按「N 对合成 1 条」分组**，不足 N 对不压（不许 1 对單獨成組）。
 - **攒够 N 对 → 合成 1 条摘要**（`summaryBatchPairs` 的语义，不是每对一条）。字数上限按 N 放大
   （`maxChars = SUMMARY_MAX_CHARS × N`）。
 - all 模式靠 assemble 预算裁剪，裁完按**整对**回退（`trimHistoryToExchanges`），被裁的那段进摘要库，
@@ -328,6 +339,13 @@
   解密先试旧 fileKey 再试 v2；解不开的标 `broken` 跳过、`migrateBlobKeys` 用本地明文自愈。详见 §6 第四轮。
   校验在 `src/core/storage/image.ts`：magic byte 白名单（PNG/JPEG/GIF/WebP）、**拒绝 SVG**、
   原图 ≤10 MB、最长边 ≤4096，再压到封面 512 / 头像 128。
+- **上下文口径（使用者 2026-10-18 定稿）**：模型上下文大小就是总容量，**不减去最大回复长度**；
+  占用百分比、组装裁剪、自动压缩阈值全部以 `contextLength` 为分母。最大回复长度只在模型配置里检查
+  （`maxTokens > contextLength` 时红字提醒 + 保存 toast）。
+- **iOS 黑屏自保**：串流中的半条回复定期存进 `chat.vars.__partialReply`，下次开对话会补成 incomplete 讯息；
+  聊天页只渲染最近 60 条气泡（可往上载入更早），防止大历史把 WebProcess 压垮。
+- **PNG 卡**：卡片列表「导出」可选 ZIP / PNG。PNG 同时含酒馆标准 `chara` 与本应用私有 `dsh_card`
+  （整包 zip base64，含互动页/世界书），导入优先读私有块；没有 PNG 封面时用 1×1 透明底图，仍可导出。
 - **「清空本机所有数据」= 真全清**（wipeAllLocalData）：删除所有账号的 IndexedDB、清 dsh-sync-*、
   重置模块层状态并重载；被其它分页占用而删不掉时回 failed，**绝不能清 token 还报成功**。
   云端数据不动；内置示范卡会在下次进入时自动重建（确认框要写清楚）。
@@ -343,7 +361,7 @@
 
 ## 8. 测试基线
 
-改之前先跑一遍确认基线：**62 个测试文件 / 452 个用例全绿**，构建通过。
+改之前先跑一遍确认基线：**62 个测试文件 / 456 个用例全绿**，构建通过。
 
 关键回归测试：
 - 装配顺序 / 世界书触发 / 正则替换 / 白名单清洗（含 XSS）/ 卡片 zip 往返 / 酒馆卡互转 / 卡片自愈 / 草稿态不落库 / 布局约束。
@@ -362,7 +380,10 @@
 - 清空/换库：**全清后所有本程式 IndexedDB（含旧账号库）都不在**、dsh-sync-* 全清、模块状态重置；
   删除被占用时回 failed 且不清 token；注册先写账号库再清匿名库；删账号同时移除 KDF 与账号库。
 - 额度/错误映射：429/limit → 限流文案；503 backend_quota → 等额度恢复；真 500 → 明说不是账号/资料问题。
-  头像解析 path 全等/basename 兜底/回退封面。
+- 上下文/压缩：**预算=完整 contextLength（不减去 maxTokens）**、模型配置 maxTokens>contextLength 有警告；
+  **自定义 50% 阈值压到 35%**、**任何路径都攒满 N 对才压**、一次最多 12 对。
+- iOS 自保：**被系统中断后 chat.vars 里的半条回复会补成 incomplete 讯息**；聊天页默认只渲染最近 60 条。
+- PNG 卡：**本应用完整 PNG 往返保留互动页/世界书**、无 PNG 封面也能导出。
 - 加密/同步：**blob v2 决定性命名**（同内容重复加密都能解）、**旧 fileKey 兼容**、**坏 blob 標 broken 不炸同步**、
   **替换重推后第三台仍解得开**（旧「换鑰匙」bug 的回归）、**migrateBlobKeys 自愈**、worker `replace=1` 覆写与配額、
   **内建卡缺失文件自愈且不覆盖使用者改动**。
@@ -375,10 +396,11 @@
 
 ### 现在的状态
 
-- 第三、四轮实测修复后的提交：见 `git log`（同步 500、摘要语义、unlocked、卡片图/头像、UI、blob v2 加密层）。
-- 线上：前端 https://34b88eab.air-roleplay.pages.dev （别名 `air-roleplay.pages.dev`）；
-  Worker https://dsh-sync-api.s17179xty.workers.dev （version `9f011096-82e0-4a5c-b46a-b1e107c776be`）。
-- 测试 62 档 / 452 例全绿；build 无错；两个浏览器探针本地 pass:true；
+- 第三～六轮实测修复后的提交：见 `git log`（同步 500、摘要语义、unlocked、卡片图/头像、UI、blob v2 加密层、
+  真清空本机资料、额度/错误分类、上下文口径与压缩目标、iOS 中断回复保留、PNG 卡）。
+- 线上：前端 https://04f3c359.air-roleplay.pages.dev （别名 `air-roleplay.pages.dev`）；
+  Worker https://dsh-sync-api.s17179xty.workers.dev （version `9f011096-82e0-4a5c-b46a-b1e107c776be`，本轮未改 worker）。
+- 测试 62 档 / 456 例全绿；build 无错；两个浏览器探针本地+线上 pass:true；新增 `shots/check-round6.mjs` 验上下文口径/PNG 导出/设置文案；
   另有账号端到端、多装置、清空本机数据三支浏览器探针（shots/，gitignore）本地/线上验证。
   账号/同步端到端探针 `shots/e2e-account.mjs`、多装置探针 `shots/e2e-multidevice.mjs` 本地与线上都全过。
 - 规格与计划：

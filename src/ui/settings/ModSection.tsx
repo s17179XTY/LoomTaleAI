@@ -47,7 +47,7 @@ export default function ModSection() {
       </div>
 
       <div className="mb-2 rounded-xl bg-black/[0.03] px-3 py-2 text-[11px] leading-relaxed text-slate-500">
-        MOD 就是一段提示词，接在系统提示词之后。开着的话**下一轮回复立刻带上它**，
+        MOD 就是一段提示词，接在系统提示词之后。开着的话下一轮回复立刻带上它，
         不用重开对话 —— 想加破甲、加写作要求、临时换风格，都用它。
       </div>
 

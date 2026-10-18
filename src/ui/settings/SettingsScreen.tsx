@@ -241,6 +241,7 @@ export default function SettingsScreen() {
       showToast('请选择服务商并填写模型名');
       return;
     }
+    if (maxOutputTooLarge) showToast('提醒：最大回复长度大于上下文大小，请求可能被服务商拒绝');
     const presetId = await savePreset({
       id: editingPresetId ?? undefined,
       providerId: presetProvider,
@@ -366,8 +367,10 @@ export default function SettingsScreen() {
     }, 200);
   };
 
+  // 使用者要求：上下文計算不做減法，只在模型設定裡提醒「最大回覆長度 > 上下文大小」
+  const maxOutputTooLarge = params.maxTokens > params.contextLength;
   const supportedFields: { key: keyof ModelParams; label: string; supported: boolean; step: number; min: number; max: number }[] = [
-    { key: 'contextLength', label: '上下文大小（模型能吃多少 token）', supported: true, step: 4096, min: 4096, max: 2000000 },
+    { key: 'contextLength', label: '上下文大小（模型能吃多少 token；占用与压缩阈值都按这个算）', supported: true, step: 4096, min: 4096, max: 2000000 },
     { key: 'temperature', label: '温度', supported: capabilities.temperature, step: 0.05, min: 0, max: 2 },
     { key: 'topP', label: 'top_p', supported: capabilities.topP, step: 0.05, min: 0, max: 1 },
     { key: 'presencePenalty', label: '存在惩罚', supported: capabilities.presencePenalty, step: 0.1, min: -2, max: 2 },
@@ -515,6 +518,13 @@ export default function SettingsScreen() {
                 </div>
               ))}
 
+              {maxOutputTooLarge && (
+                <div className="rounded-xl bg-red-50 px-3 py-2 text-[11px] leading-relaxed text-red-600">
+                  最大回复长度（{params.maxTokens}）大于上下文大小（{params.contextLength}）。
+                  大多数服务商会直接拒绝这种请求，请把「最大回复长度」调小，或把「上下文大小」调大。
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-3 text-[12px] text-slate-500">
                 {(['temperature', 'topP', 'presencePenalty', 'frequencyPenalty', 'maxTokens', 'thinkingBudget'] as const).map((key) => (
                   <label key={key} className="flex items-center gap-1">
@@ -594,7 +604,7 @@ export default function SettingsScreen() {
                 </button>
               </div>
               <div className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-                开启后：掉出上下文的对话**按对**（一条你的输入 + 一条 AI 回复）交给模型压成摘要，
+                开启后：掉出上下文的对话会按「对」（一条你的输入 + 一条 AI 回复）交给模型压成摘要，
                 存进记忆库，并在下一轮提示词里以「更早的对话摘要」回注 —— 让 AI 记得窗口外面发生过什么。
                 摘要分「用户 / 叙事」两段，AI 不会把你的选择当成自己写的。
                 关掉后：窗口外的内容不再记录（长对话会失忆）。
@@ -615,7 +625,9 @@ export default function SettingsScreen() {
                       onChange={(e) => { formTouchedRef.current = true; setSummaryTrigger(e.target.value); }}
                     />
                     <div className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                      达到阈值就从最老的对话开始压，压到大约 {SUMMARY_TARGET_PERCENT}% 就停手；
+                      达到阈值就从最老的对话开始压，压到大约{' '}
+                      {Math.max(10, Math.min(SUMMARY_TARGET_PERCENT, (Number(summaryTrigger) || DEFAULT_SUMMARY_TRIGGER) - 15))}% 就停手
+                      （默认 {DEFAULT_SUMMARY_TRIGGER}% 触发、压到 {SUMMARY_TARGET_PERCENT}%）；
                       一次最多 {SUMMARY_MAX_PAIRS_PER_RUN} 对，不够下一轮继续。
                       「只带最近 N 条」模式另有规则：掉出窗口的对话一定会被压（否则直接丢失）。
                       已经压成摘要的原文不会再送进提示词（避免原文与摘要双份、越压越大）；
@@ -623,7 +635,7 @@ export default function SettingsScreen() {
                     </div>
                   </label>
                   <label className="mt-2 block">
-                    <div className="mb-1 text-[11px] text-slate-500">攒够几对再压缩（N 对**合成 1 条**摘要；1 = 一掉出就压，调大更省钱）</div>
+                    <div className="mb-1 text-[11px] text-slate-500">攒够几对再压缩（N 对合成 1 条摘要；1 = 一掉出就压，调大更省钱）</div>
                     <input
                       type="text"
                       inputMode="numeric"

@@ -27,7 +27,8 @@ describe('摘要库与上下文设置的类型/常量', () => {
     expect(SUMMARY_TRIGGER_MIN).toBe(50);
     expect(SUMMARY_TRIGGER_MAX).toBe(92);
     expect(SUMMARY_TARGET_PERCENT).toBe(75);
-    expect(SUMMARY_MAX_PAIRS_PER_RUN).toBe(6);
+    // 一次最多壓 12 對（原本 6 對要按好幾輪才接近目標；自訂 50% 閾值時效率太差）
+    expect(SUMMARY_MAX_PAIRS_PER_RUN).toBe(12);
     expect(MEMORY_SCHEMA_VERSION).toBe('summary-v1');
     expect(SETTING_CONTEXT_MODE).toBe('contextMode');
     expect(SETTING_CONTEXT_LIMIT).toBe('contextMessageLimit');

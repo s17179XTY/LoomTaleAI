@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CardRecord } from '../../core/storage/types';
 import { deleteCard, ensureSeedCard, listCards, loadCardPackage, saveCardPackage } from '../../core/storage/cardRepo';
 import { packCard, unpackCard } from '../../core/cards/package';
-import { importStPng } from '../../core/cards/stCard';
+import { exportDshPng, importAnyPng } from '../../core/cards/stCard';
 import { useNav } from '../../state/useNav';
 import { useSession } from '../../state/useSession';
 import { useData } from '../../state/useData';
@@ -23,8 +23,10 @@ function CardCover({ assetId, fallback }: { assetId?: string; fallback: string }
   );
 }
 
-export default function CardListScreen() {  const [cards, setCards] = useState<CardRecord[]>([]);
+export default function CardListScreen() {
+  const [cards, setCards] = useState<CardRecord[]>([]);
   const [busy, setBusy] = useState(false);
+  const [exportOpen, setExportOpen] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const openCard = useSession((s) => s.openCard);
   const setTab = useNav((s) => s.setTab);
@@ -56,7 +58,8 @@ export default function CardListScreen() {  const [cards, setCards] = useState<C
     try {
       const bytes = await readFileBytes(file);
       const lower = file.name.toLowerCase();
-      const pkg = lower.endsWith('.png') ? importStPng(bytes) : unpackCard(bytes);
+      // PNG 一律先試本應用私有區塊（完整互動頁也能還原），沒有才按酒館卡解析
+      const pkg = lower.endsWith('.png') ? importAnyPng(bytes) : unpackCard(bytes);
       if (!pkg.json.name) pkg.json.name = file.name.replace(/\.[^.]+$/, '');
       pkg.json.id = '';
       const id = await saveCardPackage(pkg);
@@ -75,14 +78,28 @@ export default function CardListScreen() {  const [cards, setCards] = useState<C
     openEditor(null);
   };
 
-  const onExport = async (cardId: string, name: string) => {
+  const onExportZip = async (cardId: string, name: string) => {
     const pkg = await loadCardPackage(cardId);
     if (!pkg) return;
+    setExportOpen(null);
     // 默认不含图片（避免夹带文件、也避免把包撑大）；备份走「导出全部数据」那条路，一定会带图
     const includeAssets = pkg.assets.length > 0
       ? window.confirm(`导出「${name}」\n\n确定 = 含 ${pkg.assets.length} 张图片\n取消 = 不含图片（推荐，包更小）`)
       : false;
     downloadBytes(packCard(pkg, { includeAssets }), name + '.card.zip', 'application/zip');
+  };
+
+  /**
+   * PNG 卡（使用者要求）：
+   * 一张 PNG 同时帶酒館標準欄位 + 本應用私有區塊（完整互動頁/世界書），
+   * 匯回本應用可以 100% 還原；給外部工具也能讀提示詞。
+   */
+  const onExportPng = async (cardId: string, name: string) => {
+    const pkg = await loadCardPackage(cardId);
+    if (!pkg) return;
+    setExportOpen(null);
+    downloadBytes(exportDshPng(pkg), name + '.png', 'image/png');
+    showToast('已导出 PNG 卡（可再导入本应用，也能给酒馆类工具读）');
   };
 
   const onDelete = async (cardId: string) => {
@@ -102,7 +119,7 @@ export default function CardListScreen() {  const [cards, setCards] = useState<C
         <div className="flex items-end justify-between">
           <div>
             <div className="text-[17px] font-semibold text-slate-800">我的卡片</div>
-            <div className="mt-0.5 text-[11px] text-slate-400">支持 .card.zip 与酒馆 PNG 卡</div>
+            <div className="mt-0.5 text-[11px] text-slate-400">支持 .card.zip 与 PNG 卡（可导入酒馆卡；本应用导出的 PNG 可完整还原）</div>
           </div>
           <span className="dsh-chip">共 {cards.length} 张</span>
         </div>
@@ -130,7 +147,7 @@ export default function CardListScreen() {  const [cards, setCards] = useState<C
                   开始游玩
                 </button>
                 <button type="button" onClick={() => openEditor(c.id)} className="dsh-chip">编辑</button>
-                <button type="button" onClick={() => void onExport(c.id, c.name)} className="dsh-chip">导出</button>
+                <button type="button" onClick={() => setExportOpen(exportOpen === c.id ? null : c.id)} className="dsh-chip">导出</button>
                 <button
                   type="button"
                   onClick={() => void onDelete(c.id)}
@@ -140,6 +157,17 @@ export default function CardListScreen() {  const [cards, setCards] = useState<C
                   删除
                 </button>
               </div>
+
+              {exportOpen === c.id && (
+                <div className="mt-2 flex gap-2 rounded-xl bg-black/[0.03] p-2">
+                  <button type="button" onClick={() => void onExportZip(c.id, c.name)} className="dsh-chip flex-1 justify-center py-2 text-[12px]">
+                    ZIP 包
+                  </button>
+                  <button type="button" onClick={() => void onExportPng(c.id, c.name)} className="dsh-chip flex-1 justify-center py-2 text-[12px]">
+                    PNG 卡
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         ))}

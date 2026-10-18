@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { planSummaryGroups } from './summaryPlan';
+import { planSummaryGroups, summaryTargetPercent } from './summaryPlan';
 
 /** n 条消息 = n/2 个交换：u1,a1,u2,a2... */
 function msgs(n: number) {
@@ -79,6 +79,38 @@ describe('摘要计划：压哪几对、怎么分组', () => {
       maxPairsPerRun: 6,
     });
     expect(plan.picked.length).toBeLessThanOrEqual(6);
+  });
+
+  it('自訂閾值 50%：目標自動變成 35%，不會壓 1 對就停', () => {
+    expect(summaryTargetPercent(50, 75)).toBe(35);
+    expect(summaryTargetPercent(90, 75)).toBe(75);
+    expect(summaryTargetPercent(20, 75)).toBe(10); // 下限 10
+
+    const plan = planSummaryGroups({
+      ...base,
+      path: msgs(8),
+      windowIds: msgs(8).map((m) => m.id),
+      totalTokens: 560, // 56%，剛好是使用者回報的情境
+      triggerPercent: 50,
+      batchPairs: 2,
+      estimate: () => 300, // 一對 600，壓掉省 400 → 160（< 350 目標）
+    });
+    expect(plan.groups).toHaveLength(1);
+    expect(plan.groups[0]).toHaveLength(2); // 一定是 2 對一組，不是 1 對
+    expect(plan.picked.length % 2).toBe(0);
+  });
+
+  it('達到閾值但候選不足 batch：這一輪不動手（不允許 1 對單獨成組）', () => {
+    const plan = planSummaryGroups({
+      ...base,
+      path: msgs(4),
+      summaries: [{ toMessageId: 'a1' }], // 覆蓋到 a1，只剩 u2/a2 這 1 對候選
+      windowIds: msgs(4).map((m) => m.id),
+      totalTokens: 560,
+      triggerPercent: 50,
+      batchPairs: 2,
+    });
+    expect(plan.groups).toHaveLength(0);
   });
 
   it('全部被压过 / 没有候选 → 空计划', () => {

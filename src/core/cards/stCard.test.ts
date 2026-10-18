@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { crc32, decodeCardText, encodeCardText, exportStPng, importStPng, readPngTextChunks, writePngTextChunks } from './stCard';
+import { crc32, decodeCardText, encodeCardText, exportDshPng, exportStPng, importAnyPng, importStPng, readPngTextChunks, writePngTextChunks } from './stCard';
 import type { CardPackage } from './package';
 
 function buildBlankPng(): Uint8Array {
@@ -82,6 +82,34 @@ describe('酒馆 PNG 卡', () => {
     const back = importStPng(out);
     expect(back.json.name).toBe('测试角色');
     expect(back.json.scenario).toBe('雨夜的便利店');
+  });
+
+  it('本应用完整 PNG：同一张图既有酒馆 chara、又有私有 dsh_card（互动页也能还原）', () => {
+    const pkg: CardPackage = {
+      json: {
+        ...importStPng(writePngTextChunks(buildBlankPng(), { chara: encodeCardText(JSON.stringify(ST_CARD)) }, ['chara'])).json,
+        id: 'card-png',
+      },
+      texts: [
+        { path: 'ui/index.html', text: '<html>互动页</html>' },
+        { path: 'worldbook.json', text: JSON.stringify({ version: 1, entries: [{ id: 'w1', keys: ['k'], content: '条目' }] }) },
+      ],
+      assets: [
+        // 故意放 SVG 封面：PNG 匯出仍要成功（用 1×1 透明底圖）
+        { path: 'assets/cover.svg', mime: 'image/svg+xml', bytes: new TextEncoder().encode('<svg/>') },
+      ],
+    };
+    pkg.json.cover = 'assets/cover.svg';
+
+    const png = exportDshPng(pkg);
+    const chunks = readPngTextChunks(png);
+    expect(chunks.chara).toBeTruthy();   // 外部工具看得到
+    expect(chunks.dsh_card).toBeTruthy(); // 本應用完整資料
+
+    const back = importAnyPng(png);
+    expect(back.json.name).toBe('测试角色');
+    expect(back.texts.find((x) => x.path === 'ui/index.html')?.text).toContain('互动页');
+    expect(back.assets.some((a) => a.path === 'assets/cover.svg')).toBe(true);
   });
 
   it('没有角色数据的 PNG 给出明确错误', () => {

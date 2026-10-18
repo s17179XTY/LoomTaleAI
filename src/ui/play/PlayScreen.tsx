@@ -73,6 +73,8 @@ export default function PlayScreen() {
   const [pageOpen, setPageOpen] = useState(false);
   const [sheet, setSheet] = useState<'chats' | 'memory' | 'mods' | 'context' | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  // iOS 長時間聊天黑屏（WebProcess 被回收）：一次只渲染最近 60 條氣泡，往上載入更早的
+  const [renderLimit, setRenderLimit] = useState(60);
   const [info, setInfo] = useState<ContextPreview | null>(null);
   const [chats, setChats] = useState<ChatRecord[]>([]);
   const [editingChat, setEditingChat] = useState<string | null>(null);
@@ -85,11 +87,13 @@ export default function PlayScreen() {
 
   const card = useSession((s) => s.card);
   const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
+  const visibleMessages = messages.slice(Math.max(0, messages.length - renderLimit));
   const avatarText = cardName ? Array.from(cardName)[0] : 'AI';
   // 卡片自带的头像（聊天气泡旁边）；没有头像就用封面，两样都没有才退回「首字」
   const cardImages = resolveCardImages(card);
   const avatarUrl = useBlobUrl(cardImages.avatar?.bytes, cardImages.avatar?.mime);
   const hasMessages = messages.length > 0 || draft.length > 0;
+  useEffect(() => { setRenderLimit(60); }, [chatId]);
   // 卡片打开时互动页占满聊天框；发出第一条消息后自动收起
   const showPage = Boolean(cardUiHtml) && (!hasMessages || pageOpen);
 
@@ -257,8 +261,17 @@ export default function PlayScreen() {
               data-testid="message-scroll"
               className="flex-1 overflow-y-auto py-2"
             >
+              {ready && messages.length > visibleMessages.length && (
+                <button
+                  type="button"
+                  onClick={() => setRenderLimit((n) => n + 60)}
+                  className="mx-auto mb-2 block rounded-full bg-black/5 px-4 py-1.5 text-[11px] text-slate-500"
+                >
+                  载入更早的 {Math.min(60, messages.length - visibleMessages.length)} 条（已显示 {visibleMessages.length}/{messages.length}）
+                </button>
+              )}
               {ready &&
-                messages.map((m) => (
+                visibleMessages.map((m) => (
                   <MessageBubble
                     key={m.id}
                     role={m.role}

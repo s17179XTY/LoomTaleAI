@@ -120,7 +120,7 @@ export const SUMMARY_TRIGGER_MAX = 92;
 /** 压到大约这个占用就停手（落在 70–80% 区间） */
 export const SUMMARY_TARGET_PERCENT = 75;
 /** 一次最多压几对：太多会让这一轮等很久，压不够下一轮继续 */
-export const SUMMARY_MAX_PAIRS_PER_RUN = 6;
+export const SUMMARY_MAX_PAIRS_PER_RUN = 12;
 export const MEMORY_SCHEMA_VERSION = 'summary-v1';
 
 /** 每段摘要的字数上限 */

@@ -437,4 +437,24 @@ describe('摘要压缩（第二轮修正：不重复压、不膨胀、攒够成�
     expect(last).toContain('第4句');
   });
 });
+
+  it('系統中斷（iOS 黑屏回收）：chat.vars 裡的半條回覆會補回訊息樹，內容不被吞', async () => {
+    await useSession.getState().init();
+    const s0 = useSession.getState();
+    const chatId = s0.chatId!;
+    const parentId = s0.messages[s0.messages.length - 1]?.id ?? null;
+    await db.chats.update(chatId, {
+      vars: { __partialReply: JSON.stringify({ parentId, raw: '已經吐到一半的內容', at: Date.now() }) },
+    });
+
+    await useSession.getState().openChat(chatId);
+
+    const after = useSession.getState();
+    const last = after.messages[after.messages.length - 1];
+    expect(last.raw).toBe('已經吐到一半的內容');
+    expect(last.status).toBe('incomplete');
+    expect((await db.chats.get(chatId))?.vars.__partialReply).toBeUndefined();
+    // 而且 currentLeaf 指向它：之後可以從這裡繼續
+    expect((await db.chats.get(chatId))?.currentLeafId).toBe(last.id);
+  });
 });

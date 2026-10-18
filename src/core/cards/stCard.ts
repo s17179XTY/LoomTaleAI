@@ -1,5 +1,5 @@
 import { emptyCardJson, CARD_SPEC, type DshCardJson } from './spec';
-import type { CardPackage } from './package';
+import { packCard, unpackCard, type CardPackage } from './package';
 import type { WbEntryInput } from '../assembler/types';
 
 const PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -223,13 +223,27 @@ export function importStPng(bytes: Uint8Array): CardPackage {
   return { json, texts, assets: [{ path: 'assets/cover.png', mime: 'image/png', bytes }] };
 }
 
-export function exportStPng(pkg: CardPackage): Uint8Array {
-  const cover = pkg.assets.find((a) => a.path === pkg.json.cover) ?? pkg.assets.find((a) => a.mime === 'image/png');
-  if (!cover) throw new Error('导出酒馆卡需要一张 PNG 封面（请在卡片里放一张封面图）');
+/** 沒有 PNG 封面時用的 1×1 透明 PNG（真正封面會存進私有 dsh_card 區塊，導回本應用可完整還原） */
+const FALLBACK_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e7WQAAAABJRU5ErkJggg==';
+const DSH_PNG_KEY = 'dsh_card';
+
+function fallbackPng(): Uint8Array {
+  return base64ToBytes(FALLBACK_PNG_B64);
+}
+
+function pickCoverPng(pkg: CardPackage): Uint8Array | null {
+  const cover = pkg.assets.find((a) => a.path === pkg.json.cover);
+  if (cover?.mime === 'image/png' && isPng(cover.bytes)) return cover.bytes;
+  const anyPng = pkg.assets.find((a) => a.mime === 'image/png' && isPng(a.bytes));
+  return anyPng ? anyPng.bytes : null;
+}
+
+/** 卡片 → 酒館標準欄位（外部工具只讀這份） */
+function stCardJsonOf(pkg: CardPackage): Record<string, unknown> {
   const entries = pkg.json.worldbook
     ? JSON.parse(pkg.texts.find((t) => t.path === pkg.json.worldbook)?.text ?? '{"entries":[]}').entries ?? []
     : [];
-  const st = {
+  return {
     spec: 'chara_card_v2',
     spec_version: '2.0',
     name: pkg.json.name,
@@ -256,7 +270,41 @@ export function exportStPng(pkg: CardPackage): Uint8Array {
       })),
     },
   };
-  return writePngTextChunks(cover.bytes, { chara: encodeCardText(JSON.stringify(st)) }, ['chara', 'ccv3']);
+}
+
+/**
+ * 匯出「本應用完整 PNG 卡」：
+ * 同一張 PNG 寫兩份資料 —— ① chara：酒館標準格式；② dsh_card：整包 zip 的 base64（含互動頁、封面等所有檔案）。
+ * 匯回本應用優先讀 dsh_card（完整還原），外部工具讀 chara。封面不是 PNG 時用 1×1 透明圖墊底。
+ */
+export function exportDshPng(pkg: CardPackage): Uint8Array {
+  const base = pickCoverPng(pkg) ?? fallbackPng();
+  const zip = packCard(pkg, { includeAssets: true });
+  return writePngTextChunks(base, {
+    chara: encodeCardText(JSON.stringify(stCardJsonOf(pkg))),
+    [DSH_PNG_KEY]: bytesToBase64(zip),
+  }, ['chara', 'ccv3', DSH_PNG_KEY]);
+}
+
+/** 匯入 PNG：優先讀本應用私有區塊（完整還原），沒有才退回酒館卡解析 */
+export function importAnyPng(bytes: Uint8Array): CardPackage {
+  if (!isPng(bytes)) throw new Error('不是 PNG 文件');
+  const chunks = readPngTextChunks(bytes);
+  const ours = chunks[DSH_PNG_KEY];
+  if (ours) {
+    try {
+      return unpackCard(base64ToBytes(ours));
+    } catch {
+      // 私有區塊壞了再退回酒館格式
+    }
+  }
+  return importStPng(bytes);
+}
+
+export function exportStPng(pkg: CardPackage): Uint8Array {
+  const coverBytes = pickCoverPng(pkg);
+  if (!coverBytes) throw new Error('导出酒馆卡需要一张 PNG 封面（请在卡片里放一张封面图）');
+  return writePngTextChunks(coverBytes, { chara: encodeCardText(JSON.stringify(stCardJsonOf(pkg))) }, ['chara', 'ccv3']);
 }
 
 export { CARD_SPEC };

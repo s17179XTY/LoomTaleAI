@@ -44,6 +44,15 @@ export interface SummaryPlan {
 
 const EMPTY: SummaryPlan = { groups: [], picked: [] };
 
+/**
+ * 達到觸發閾值後要壓到多少。
+ * 預設 90→75（維持原本說明）；自訂閾值時壓到「閾值−15%」，最低 10%，
+ * 否則設 50% 觸發時，56% 已經低於寫死的 75%，壓 1 對就停手（使用者回報的 bug）。
+ */
+export function summaryTargetPercent(triggerPercent: number, targetPercent: number): number {
+  return Math.max(10, Math.min(targetPercent, triggerPercent - 15));
+}
+
 export function planSummaryGroups(input: SummaryPlanInput): SummaryPlan {
   const estimate = input.estimate ?? estimateTokens;
   const { path } = input;
@@ -63,7 +72,8 @@ export function planSummaryGroups(input: SummaryPlanInput): SummaryPlan {
 
   const budget = input.budget;
   const triggerTokens = budget > 0 ? budget * (input.triggerPercent / 100) : Number.POSITIVE_INFINITY;
-  const targetTokens = budget > 0 ? budget * (input.targetPercent / 100) : 0;
+  const targetPercent = summaryTargetPercent(input.triggerPercent, input.targetPercent);
+  const targetTokens = budget > 0 ? budget * (targetPercent / 100) : 0;
   const batch = Math.max(1, input.batchPairs);
 
   const picked: Exchange[] = [];
@@ -73,11 +83,14 @@ export function planSummaryGroups(input: SummaryPlanInput): SummaryPlan {
     let projected = input.totalTokens;
     for (const ex of candidates) {
       if (picked.length >= input.maxPairsPerRun) break;
-      if (picked.length > 0 && projected <= targetTokens) break;
       picked.push(ex);
       projected -= Math.max(0, pairTokens(ex) - 200);
+      // 至少湊滿一組才算「壓縮」；不足組數就等下一輪（strict batch 語義）
+      if (picked.length >= batch && projected <= targetTokens) break;
     }
-    if (picked.length === 0) return EMPTY;
+    if (picked.length < batch) return EMPTY;
+    const whole = Math.floor(picked.length / batch) * batch;
+    picked.length = whole;
   } else {
     const outside = candidates.filter((ex) => !windowSet.has(ex.ids[0]));
     if (outside.length < batch) return EMPTY;

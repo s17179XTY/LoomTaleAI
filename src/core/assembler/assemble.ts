@@ -86,7 +86,9 @@ export function assemble(input: AssembleInput): AssembledRequest {
   entries.sort((a, b) =>
     POSITION_RANK[a.position] - POSITION_RANK[b.position] || a.priority - b.priority);
 
-  const budgetTotal = limits.contextLength - limits.maxTokens - limits.reserve;
+  // 使用者定稿：上下文大小＝模型總共能吃的量。最大回覆長度不從這裡扣（它只限制輸出，
+  // 設定頁會在「最大回覆長度 > 上下文大小」時警告）；reserve 保留欄位但不再參與計算。
+  const budgetTotal = limits.contextLength;
   let total = entries.reduce((s, e) => s + e.tokens, 0);
   const dropped: PromptEntry[] = [];
 

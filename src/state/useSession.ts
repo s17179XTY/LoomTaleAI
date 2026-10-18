@@ -187,6 +187,64 @@ export async function memoryEnabled(): Promise<boolean> {
  * 这里以「最后一条被裁掉的消息」为界，把它所在的整个交换都算窗口外，
  * 这样窗口外的那段才能整段进摘要库，不会出现「既没进提示词、也没进摘要」的黑洞。
  */
+/**
+ * iOS PWA 長時間聊天會被系統回收 WebProcess（黑屏 1~2 秒後自己回來）。
+ * 串流中的內容只存在記憶體 draft，回來就整段被吞掉。
+ * 做法：把「正在生成的回覆」定期塞進 chat.vars（同一筆 chats 列，寫入很輕），
+ * 下次開對話時若發現它還在，就補成一條 incomplete 訊息，內容不會丟。
+ */
+const PARTIAL_REPLY_KEY = '__partialReply';
+
+interface PartialReply {
+  parentId: string | null;
+  raw: string;
+  at: number;
+}
+
+function readPartialReply(vars: Record<string, string> | undefined): PartialReply | null {
+  const raw = vars?.[PARTIAL_REPLY_KEY];
+  if (!raw) return null;
+  try {
+    const p = JSON.parse(raw) as Partial<PartialReply>;
+    if (typeof p.raw !== 'string' || !p.raw.trim()) return null;
+    return { parentId: p.parentId ?? null, raw: p.raw, at: typeof p.at === 'number' ? p.at : 0 };
+  } catch {
+    return null;
+  }
+}
+
+function withPartialReply(vars: Record<string, string> | undefined, partial: PartialReply | null): Record<string, string> {
+  const next = { ...(vars ?? {}) };
+  if (partial && partial.raw.trim()) next[PARTIAL_REPLY_KEY] = JSON.stringify(partial);
+  else delete next[PARTIAL_REPLY_KEY];
+  return next;
+}
+
+/** 開對話時把「上次被系統中斷的半條回覆」補回訊息樹（內容不吞） */
+async function recoverPartialReply(
+  chatId: string,
+  path: MessageRecord[],
+  vars: Record<string, string> | undefined,
+): Promise<MessageRecord[]> {
+  const partial = readPartialReply(vars);
+  if (!partial) return path;
+  try {
+    const msg: MessageRecord = {
+      id: newId('m_'), chatId, parentId: partial.parentId, role: 'assistant', raw: partial.raw,
+      status: 'incomplete', tokensIn: 0, tokensOut: 0, model: 'recovered', createdAt: Date.now(),
+    };
+    await db.messages.add(msg);
+    await db.chats.update(chatId, {
+      currentLeafId: msg.id,
+      updatedAt: Date.now(),
+      vars: withPartialReply(vars, null),
+    });
+    return [...path, msg];
+  } catch {
+    return path;
+  }
+}
+
 function trimHistoryToExchanges(messages: MessageRecord[], droppedIds: Set<string>): MessageRecord[] {
   if (droppedIds.size === 0) return messages;
   const exchanges = buildExchanges(messages.map((m) => ({ id: m.id, role: m.role })));
@@ -440,7 +498,8 @@ export const useSession = create<SessionState>((set, get) => {
     const windowSet = new Set(historyMsgs.map((m) => m.id));
     const windowIds = path.filter((m) => windowSet.has(m.id)).map((m) => m.id);
     const outsideIds = path.filter((m) => !windowSet.has(m.id)).map((m) => m.id);
-    const budget = limits.contextLength - limits.maxTokens - limits.reserve;
+    // 顯示/壓縮閾值一律以「模型能吃的上下文大小」為分母，不做任何減法
+    const budget = limits.contextLength;
     return {
       assembled,
       budget,
@@ -507,6 +566,22 @@ export const useSession = create<SessionState>((set, get) => {
 
     let acc = '';
     let failure: string | null = null;
+    // 節流：每次 delta 都 set({draft}) 會在長對話（大量氣泡）下每 24ms 全畫面重排，
+    // 這正是 iOS WebProcess 被記憶體/CPU 壓力回收（黑屏）的誘因之一。
+    let lastUiAt = 0;
+    let lastPersistAt = 0;
+    const chatRow = await db.chats.get(chatId);
+    const baseVars = chatRow?.vars ?? {};
+    const persistPartial = async (force = false): Promise<void> => {
+      const now = Date.now();
+      if (!force && now - lastPersistAt < 1200) return;
+      lastPersistAt = now;
+      try {
+        await db.chats.update(chatId, { vars: withPartialReply(baseVars, acc.trim() ? { parentId, raw: acc, at: now } : null) });
+      } catch {
+        // 落庫失敗不影響生成
+      }
+    };
 
     try {
       // 準備階段就被按了停止（組提示詞那些 await 很花時間）：直接收工，不必再打模型
@@ -523,7 +598,12 @@ export const useSession = create<SessionState>((set, get) => {
       })) {
         if (ev.type === 'text') {
           acc += ev.delta;
-          set({ draft: acc });
+          const now = Date.now();
+          if (now - lastUiAt >= 80) {
+            lastUiAt = now;
+            set({ draft: acc });
+          }
+          void persistPartial();
         } else if (ev.type === 'error') {
           failure = ev.message;
         }
@@ -543,7 +623,11 @@ export const useSession = create<SessionState>((set, get) => {
       if (revert) {
         // 撤回刚发的那条使用者讯息，世界线回到发送前，并把文字放回输入框
         await db.messages.delete(revert.id);
-        await db.chats.update(chatId, { currentLeafId: revert.parentId, updatedAt: Date.now() });
+        await db.chats.update(chatId, {
+          currentLeafId: revert.parentId,
+          updatedAt: Date.now(),
+          vars: withPartialReply(baseVars, null),
+        });
         set({
           messages: await pathToLeaf(chatId, revert.parentId),
           draft: '',
@@ -552,6 +636,12 @@ export const useSession = create<SessionState>((set, get) => {
           restoreInput: revert.text,
         });
       } else {
+        await persistPartial(true);
+        await db.chats.update(chatId, {
+          currentLeafId: parentId,
+          updatedAt: Date.now(),
+          vars: withPartialReply(baseVars, null),
+        });
         set({
           messages: await pathToLeaf(chatId, parentId),
           draft: '',
@@ -568,7 +658,11 @@ export const useSession = create<SessionState>((set, get) => {
       status, tokensIn: 0, tokensOut: 0, model: modelName, createdAt: Date.now(),
     };
     await db.messages.add(assistantMsg);
-    await db.chats.update(chatId, { currentLeafId: assistantMsg.id, updatedAt: Date.now() });
+    await db.chats.update(chatId, {
+      currentLeafId: assistantMsg.id,
+      updatedAt: Date.now(),
+      vars: withPartialReply(baseVars, null),
+    });
 
     // 记忆托管不再把 AI 回复里的记忆块抓进表里 —— 窗口外的内容由摘要库接管（见 ensureSummaries）
     const freshRules = await loadRulesForChat(chatId, card);
@@ -755,8 +849,11 @@ export const useSession = create<SessionState>((set, get) => {
         modelLabel: activePreset ? activePreset.provider.label + ' · ' + activePreset.preset.model : 'mock 模拟模型',
         cardName: card.json.name,
         chatId: chat.id,
-        // 正在生成时不要把画面重设：draft / streaming 必须原样留着
-        messages: inFlight ? get().messages : await pathToLeaf(chat.id, chat.currentLeafId),
+        // 正在生成时不要把画面重设：draft / streaming 必须原样留着；
+        // 若上次被系統回收，把留在 chat.vars 的半條回覆補回訊息樹
+        messages: inFlight
+          ? get().messages
+          : await recoverPartialReply(chat.id, await pathToLeaf(chat.id, chat.currentLeafId), chat.vars),
         regexRules: displayRules(rules),
         cardUiHtml: card.json.ui?.entry ? findText(card, card.json.ui.entry) ?? null : null,
         memoryCount: memories.length,
@@ -933,9 +1030,14 @@ export const useSession = create<SessionState>((set, get) => {
       if (!card) return;
       const rules = await loadRulesForChat(chatId, card);
       const memories = await listSummaries(chatId);
+      const recoveredPath = await recoverPartialReply(
+        chatId,
+        await pathToLeaf(chatId, chat.currentLeafId),
+        chat.vars,
+      );
       set({
         ready: true, cardId: chat.cardId, card, cardName: card.json.name, chatId,
-        messages: await pathToLeaf(chatId, chat.currentLeafId),
+        messages: recoveredPath,
         regexRules: displayRules(rules),
         cardUiHtml: card.json.ui?.entry ? findText(card, card.json.ui.entry) ?? null : null,
         memories,
