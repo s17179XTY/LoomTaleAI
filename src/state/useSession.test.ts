@@ -5,6 +5,7 @@ import { createMockAdapter } from '../core/providers/mock';
 import { setAdapter, useSession } from './useSession';
 import { addSummary, listSummaries } from '../core/storage/memoryStore';
 import { SETTING_CONTEXT_LIMIT, SETTING_CONTEXT_MODE } from '../core/storage/types';
+import { saveProvider, savePreset, setActive } from '../core/storage/providerRepo';
 import type { ProviderAdapter, StreamEvent } from '../core/providers/types';
 
 function abortError(): Error {
@@ -42,7 +43,7 @@ beforeEach(async () => {
   useSession.setState({
     ready: false, cardId: null, cardName: '', card: null, modelLabel: 'mock', chatId: null,
     messages: [], draft: '', streaming: false, summarizing: false, error: null,
-    regexRules: [], memories: [], memoryCount: 0, cardUiHtml: null,
+    regexRules: [], memories: [], memoryCount: 0, cardUiHtml: null, thinkingLevels: [], thinkingLevel: null,
   });
   setAdapter(createMockAdapter('回复内容', { chunkSize: 100, delayMs: 0 }));
 });
@@ -456,5 +457,55 @@ describe('摘要压缩（第二轮修正：不重复压、不膨胀、攒够成�
     expect((await db.chats.get(chatId))?.vars.__partialReply).toBeUndefined();
     // 而且 currentLeaf 指向它：之後可以從這裡繼續
     expect((await db.chats.get(chatId))?.currentLeafId).toBe(last.id);
+  });
+
+  it('思考档位：按当前模型配置显示；切换后写进当前对话，换模型后无效值回退默认', async () => {
+    const pid = await saveProvider({ label: '测试服务商', protocol: 'openai', baseUrl: 'https://x.test', apiKey: '' });
+    const mid = await savePreset({
+      providerId: pid,
+      model: 'agnes-3.0-flash',
+      thinking: {
+        enabled: true,
+        levels: [
+          { label: '无', value: 'none' },
+          { label: '中', value: 'medium' },
+          { label: '超高', value: 'xhigh' },
+        ],
+        defaultLevel: 'medium',
+      },
+    });
+    await setActive(pid, mid);
+    setAdapter(createMockAdapter('回复内容', { chunkSize: 100, delayMs: 0 }));
+    await useSession.getState().init();
+
+    const s0 = useSession.getState();
+    expect(s0.thinkingLevels.map((l) => l.value)).toEqual(['none', 'medium', 'xhigh']);
+    expect(s0.thinkingLevel).toBe('medium'); // 没选过 → 用模型配置默认
+
+    const chatId = s0.chatId!;
+    await useSession.getState().setThinkingLevel('xhigh');
+    expect(useSession.getState().thinkingLevel).toBe('xhigh');
+    expect((await db.chats.get(chatId))?.vars.__thinkingLevel).toBe('xhigh');
+
+    // 重新打开对话，选择要保留
+    await useSession.getState().openChat(chatId);
+    expect(useSession.getState().thinkingLevel).toBe('xhigh');
+
+    // 换成另一个不支持 xhigh 的模型 → 按新模型默认回退
+    const mid2 = await savePreset({
+      providerId: pid,
+      model: 'deepseek-v41-flash',
+      thinking: {
+        enabled: true,
+        levels: [{ label: '低', value: 'low' }, { label: '高', value: 'high' }],
+        defaultLevel: 'low',
+      },
+    });
+    await setActive(pid, mid2);
+    await useSession.getState().openChat(chatId);
+    expect(useSession.getState().thinkingLevels.map((l) => l.value)).toEqual(['low', 'high']);
+    expect(useSession.getState().thinkingLevel).toBe('low');
+
+    await setActive(null, null);
   });
 });

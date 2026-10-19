@@ -15,6 +15,8 @@ export interface ChatRequest {
   capabilities: ModelCapability;
   /** 使用者按「停止」時會被 abort：串流要立刻收手，而且**不能**把它當成錯誤回報 */
   signal?: AbortSignal;
+  /** OpenAI 兼容的思考強度（reasoning_effort）：none/low/medium/xhigh/max… 由模型配置決定 */
+  thinkingLevel?: string;
 }
 
 /** 使用者主動停止（AbortController）與真正的連線失敗要分得開，否則「停止」會變成紅色錯誤訊息 */

@@ -121,6 +121,8 @@
      ⋮ 菜单按下才展开（含 对话/MOD/记忆）、右上角 **+ 新对话**、图标无边框、菜单宽度适配文字、
      设置页的上下文模式/条数/摘要开关/压缩阈值/MOD 分节/上下文大小滑块、
      聊 4 轮后**真的生成摘要**、MOD 面板、单颗方向滚动钮、对话列表右侧图标与「对话N」命名。
+   - 两个探针都会用同一个浏览器 profile：**跑过「建立服務商/模型並設為當前」的檢查後，要清掉 `C:\Temp\dsh-chrome-probe` 再跑探針**，
+     否則探針會用那個連不上的模型發請求而失敗（本輪踩過）。
    - 两个探针都会用同一个浏览器 profile，**重复跑会看到上一轮留下的资料**（摘要条数会累加）——
      断言要写成「存在」而不是「等于某个数」。
    - 账号/同步有第三支端到端探针 `shots/e2e-account.mjs`（gitignore；需要本机 Worker 8787 在跑）：
@@ -262,6 +264,13 @@
 | 导出只有 ZIP，没有 PNG 卡 | `stCard.ts` 只有酒馆 PNG 读写、导出 UI 没接 | 新增「本应用完整 PNG」：同一张图写标准 `chara`（外部工具可读）+ 私有 `dsh_card`（整包 zip base64，含互动页/世界书）；封面不是 PNG 时用 1×1 透明图垫底；导入优先读私有块。卡片列表「导出」→ 选 ZIP / PNG。 |
 | 用户界面出现给开发者看的说明 | 旧文档残留 | 删除 CardEditor「实际注入顺序」里的「主人公设定/前情提要**不注入**」括注；清掉设置页/MOD 文案里的 markdown 星号。 |
 
+### 第七轮使用者新需求：思考強度檔位（2026-10-18）
+
+| 需求 | 處理 |
+|---|---|
+| 模型配置要能按「該模型支援哪些檔位」設思考強度（Agnes：none/low/medium/xhigh；DeepSeek：none/low/high/max；有些模型 high 就是 max） | 每個模型配置自帶一張可編輯的「檔位表」＝顯示名 + 發送值（可不同 → 支援 high→max 映射），另有預設檔位（可選不傳）。聊天頁 ⋮ 菜單只顯示當前模型支援的檔位，選擇存在當前對話的 `chat.vars.__thinkingLevel`，換模型自動失效回退預設。 |
+| OpenAI 兼容請求不要把 Claude 的 thinking 欄位發出去 | `openai.ts` 移除舊的 `body.thinking={type,budget_tokens}`，改成 `reasoning_effort: <發送值>`（只在這輪解析出有效檔位時才帶；不傳＝服務商預設）。Claude 原生仍走 anthropic.ts 的 budget_tokens，不受影響。 |
+
 ## 7. 数据模型与关键规则
 
 - `messages` 是**树**（`parentId` + `chats.currentLeafId`）：重新生成 = 挂第二个孩子，回溯 = 把 currentLeafId 指回历史节点。
@@ -344,6 +353,9 @@
   （`maxTokens > contextLength` 时红字提醒 + 保存 toast）。
 - **iOS 黑屏自保**：串流中的半条回复定期存进 `chat.vars.__partialReply`，下次开对话会补成 incomplete 讯息；
   聊天页只渲染最近 60 条气泡（可往上载入更早），防止大历史把 WebProcess 压垮。
+- **思考強度**：`ModelPresetRecord.thinking = { enabled, levels:[{label,value}], defaultLevel }`；
+  OpenAI 兼容走 `reasoning_effort`（`availableThinkingLevels` / `resolveThinkingLevel` / chat.vars 讀寫在 `core/providers/thinking.ts`）；
+  聊天 ⋮ 菜單與模型配置頁都可調。舊 preset 沒有 thinking 欄位＝未啟用。
 - **PNG 卡**：卡片列表「导出」可选 ZIP / PNG。PNG 同时含酒馆标准 `chara` 与本应用私有 `dsh_card`
   （整包 zip base64，含互动页/世界书），导入优先读私有块；没有 PNG 封面时用 1×1 透明底图，仍可导出。
 - **「清空本机所有数据」= 真全清**（wipeAllLocalData）：删除所有账号的 IndexedDB、清 dsh-sync-*、
@@ -361,7 +373,7 @@
 
 ## 8. 测试基线
 
-改之前先跑一遍确认基线：**62 个测试文件 / 456 个用例全绿**，构建通过。
+改之前先跑一遍确认基线：**63 个测试文件 / 464 个用例全绿**，构建通过。
 
 关键回归测试：
 - 装配顺序 / 世界书触发 / 正则替换 / 白名单清洗（含 XSS）/ 卡片 zip 往返 / 酒馆卡互转 / 卡片自愈 / 草稿态不落库 / 布局约束。
@@ -384,6 +396,8 @@
   **自定义 50% 阈值压到 35%**、**任何路径都攒满 N 对才压**、一次最多 12 对。
 - iOS 自保：**被系统中断后 chat.vars 里的半条回复会补成 incomplete 讯息**；聊天页默认只渲染最近 60 条。
 - PNG 卡：**本应用完整 PNG 往返保留互动页/世界书**、无 PNG 封面也能导出。
+- 思考强度：**只显示模型支援的檔位**、**顯示名/發送值可分開（high→max 映射）**、**換模型後失效回退預設**、
+  **OpenAI 兼容只發 reasoning_effort、不再發 Claude 的 thinking 欄位**。
 - 加密/同步：**blob v2 决定性命名**（同内容重复加密都能解）、**旧 fileKey 兼容**、**坏 blob 標 broken 不炸同步**、
   **替换重推后第三台仍解得开**（旧「换鑰匙」bug 的回归）、**migrateBlobKeys 自愈**、worker `replace=1` 覆写与配額、
   **内建卡缺失文件自愈且不覆盖使用者改动**。
@@ -396,11 +410,12 @@
 
 ### 现在的状态
 
-- 第三～六轮实测修复后的提交：见 `git log`（同步 500、摘要语义、unlocked、卡片图/头像、UI、blob v2 加密层、
+- 第三～七轮（修復＋思考檔位）的提交：见 `git log`（同步 500、摘要语义、unlocked、卡片图/头像、UI、blob v2 加密层、
   真清空本机资料、额度/错误分类、上下文口径与压缩目标、iOS 中断回复保留、PNG 卡）。
-- 线上：前端 https://04f3c359.air-roleplay.pages.dev （别名 `air-roleplay.pages.dev`）；
-  Worker https://dsh-sync-api.s17179xty.workers.dev （version `9f011096-82e0-4a5c-b46a-b1e107c776be`，本轮未改 worker）。
-- 测试 62 档 / 456 例全绿；build 无错；两个浏览器探针本地+线上 pass:true；新增 `shots/check-round6.mjs` 验上下文口径/PNG 导出/设置文案；
+- 线上：前端 https://65239202.air-roleplay.pages.dev （别名 `air-roleplay.pages.dev`）；
+  Worker https://dsh-sync-api.s17179xty.workers.dev （version `9f011096-82e0-4a5c-b46a-b1e107c776be`，本輪未改 worker）。
+- 测试 63 档 / 464 例全绿；build 无错；两个浏览器探针本地+线上 pass:true；`shots/check-round6.mjs`（上下文口径/PNG/设置文案）
+  与 `shots/check-thinking.mjs`（模型配置档位表 + 聊天 ⋮ 思考菜单）本地+线上 pass；
   另有账号端到端、多装置、清空本机数据三支浏览器探针（shots/，gitignore）本地/线上验证。
   账号/同步端到端探针 `shots/e2e-account.mjs`、多装置探针 `shots/e2e-multidevice.mjs` 本地与线上都全过。
 - 规格与计划：

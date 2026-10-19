@@ -14,9 +14,9 @@ export function buildOpenAIBody(cfg: ProviderConfig, req: ChatRequest): Record<s
   if (capabilities.presencePenalty) body.presence_penalty = params.presencePenalty;
   if (capabilities.frequencyPenalty) body.frequency_penalty = params.frequencyPenalty;
   if (capabilities.maxTokens) body.max_tokens = params.maxTokens;
-  if (capabilities.thinkingBudget && params.thinkingBudget > 0) {
-    body.thinking = { type: 'enabled', budget_tokens: params.thinkingBudget };
-  }
+  // 思考強度：OpenAI 兼容協議用頂層 reasoning_effort。
+  // 以前這裡發 thinking:{type,budget_tokens}（Claude 風格），多數兼容站不認；Claude 原生在 anthropic.ts 裡另外處理。
+  if (req.thinkingLevel) body.reasoning_effort = req.thinkingLevel;
   return body;
 }
 

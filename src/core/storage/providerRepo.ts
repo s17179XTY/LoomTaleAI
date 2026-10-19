@@ -1,7 +1,8 @@
 import { db, newId } from './db';
-import type { ModelCapability, ModelParams, ModelPresetRecord, ProviderRecord } from './types';
+import type { ModelCapability, ModelParams, ModelPresetRecord, ProviderRecord, ThinkingConfig } from './types';
 import { DEFAULT_PARAMS } from './types';
 import { adapterFor, defaultCapabilityFor } from '../providers/registry';
+import { normalizeThinkingConfig } from '../providers/thinking';
 
 export const ACTIVE_PROVIDER_KEY = 'activeProviderId';
 export const ACTIVE_PRESET_KEY = 'activePresetId';
@@ -44,6 +45,7 @@ export async function savePreset(input: {
   model: string;
   params?: Partial<ModelParams>;
   capabilities?: Partial<ModelCapability>;
+  thinking?: ThinkingConfig;
 }): Promise<string> {
   const id = input.id ?? newId('mp_');
   const provider = await db.providers.get(input.providerId);
@@ -54,6 +56,8 @@ export async function savePreset(input: {
     model: input.model,
     params: { ...DEFAULT_PARAMS, ...(input.params ?? {}) },
     capabilities: { ...defaultCapabilityFor(protocol), ...(input.capabilities ?? {}) },
+    // 舊版沒有 thinking 欄位 → 一律整理成「未啟用」的合法結構
+    thinking: normalizeThinkingConfig(input.thinking),
   };
   await db.modelPresets.put(record);
   return id;

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { db, DEFAULT_DB_NAME, switchDatabase } from '../../core/storage/db';
-import type { ModelCapability, ModelParams, ModelPresetRecord, ProviderRecord, RegexScriptRecord } from '../../core/storage/types';
-import { DEFAULT_CAPABILITY, DEFAULT_CONTEXT_LIMIT, DEFAULT_PARAMS, DEFAULT_SUMMARY_TRIGGER, SETTING_CONTEXT_LIMIT, SETTING_CONTEXT_MODE, SETTING_SUMMARY_TRIGGER, SUMMARY_MAX_PAIRS_PER_RUN, SUMMARY_TARGET_PERCENT, SUMMARY_TRIGGER_MAX, SUMMARY_TRIGGER_MIN, type ContextMode } from '../../core/storage/types';
+import type {
+  ModelCapability, ModelParams, ModelPresetRecord, ProviderRecord, RegexScriptRecord, ThinkingConfig,
+} from '../../core/storage/types';
+import { DEFAULT_CAPABILITY, DEFAULT_CONTEXT_LIMIT, DEFAULT_PARAMS, DEFAULT_SUMMARY_TRIGGER, EMPTY_THINKING, SETTING_CONTEXT_LIMIT, SETTING_CONTEXT_MODE, SETTING_SUMMARY_TRIGGER, SUMMARY_MAX_PAIRS_PER_RUN, SUMMARY_TARGET_PERCENT, SUMMARY_TRIGGER_MAX, SUMMARY_TRIGGER_MIN, type ContextMode } from '../../core/storage/types';
 import {
   deletePreset, deleteProvider, getActive, listPresets, listProviders,
   savePreset, saveProvider, setActive, testConnection,
@@ -57,6 +59,10 @@ export default function SettingsScreen() {
   const [presetModel, setPresetModel] = useState('');
   const [params, setParams] = useState<ModelParams>({ ...DEFAULT_PARAMS });
   const [capabilities, setCapabilities] = useState<ModelCapability>({ ...DEFAULT_CAPABILITY });
+  // 思考強度檔位：每個模型自己一張表（Agnes 有 xhigh、DeepSeek 有 max）；預設不啟用
+  const [thinking, setThinking] = useState<ThinkingConfig>(() => ({
+    ...EMPTY_THINKING, levels: EMPTY_THINKING.levels.map((l) => ({ ...l })),
+  }));
   /**
    * 上下文条数刻意用**字串**存：用 number 的話，使用者把欄位清空會變成 `Number('') = 0`，
    * 受控 input 立刻被塞回一個 0，變成「打都打不了字」。改成存字串、按保存時才驗證。
@@ -248,6 +254,7 @@ export default function SettingsScreen() {
       model: presetModel.trim(),
       params,
       capabilities,
+      thinking,
     });
     setPresetOpen(false);
     setPresetModel('');
@@ -269,6 +276,9 @@ export default function SettingsScreen() {
     setPresetModel(preset.model);
     setParams({ ...DEFAULT_PARAMS, ...preset.params });
     setCapabilities({ ...defaultCapabilityFor('openai'), ...preset.capabilities });
+    setThinking(preset.thinking
+      ? { ...preset.thinking, levels: preset.thinking.levels.map((l) => ({ ...l })) }
+      : { ...EMPTY_THINKING, levels: EMPTY_THINKING.levels.map((l) => ({ ...l })) });
     setPresetOpen(true);
   };
 
@@ -456,6 +466,7 @@ export default function SettingsScreen() {
                 setPresetProvider(pid);
                 setCapabilities({ ...defaultCapabilityFor(providers[0]?.protocol ?? 'openai') });
                 setParams({ ...DEFAULT_PARAMS });
+                setThinking({ ...EMPTY_THINKING, levels: EMPTY_THINKING.levels.map((l) => ({ ...l })) });
                 setPresetOpen(true);
               }}>
               + 新增模型配置
@@ -475,7 +486,7 @@ export default function SettingsScreen() {
                 </div>
                 <div className="flex shrink-0 gap-2 text-[12px]">
                   <button type="button" className="text-[#0072E3]"
-                    onClick={() => void setActive(m.providerId, m.id).then(refresh)}>设为当前</button>
+                    onClick={() => void setActive(m.providerId, m.id).then(async () => { await refresh(); await refreshModelLabel(); })}>设为当前</button>
                   <button type="button" className="text-slate-500"
                     onClick={() => openPresetEditor(m)}>编辑</button>
                   <button type="button" className="text-red-500"
@@ -524,6 +535,89 @@ export default function SettingsScreen() {
                   大多数服务商会直接拒绝这种请求，请把「最大回复长度」调小，或把「上下文大小」调大。
                 </div>
               )}
+
+              <div className="rounded-xl border border-black/10 p-2.5">
+                <label className="flex items-center justify-between gap-2 text-[12px] text-slate-600">
+                  <span className="font-medium">思考强度档位（OpenAI 兼容：reasoning_effort）</span>
+                  <input
+                    type="checkbox"
+                    aria-label="启用思考强度档位"
+                    checked={thinking.enabled}
+                    onChange={(e) => setThinking((t) => ({ ...t, enabled: e.target.checked }))}
+                  />
+                </label>
+                {thinking.enabled && (
+                  <>
+                    <div className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                      只填这个模型真的支持的档位；「显示名」和「发送值」可以不同
+                      （例如显示「最高」、发送 high，就代表这个模型的 high 就是 max）。
+                    </div>
+                    {thinking.levels.map((lv, i) => (
+                      <div key={i} className="mt-1.5 flex items-center gap-1.5">
+                        <input
+                          aria-label={"档位显示名 " + (i + 1)}
+                          className={inputClass + " !py-1.5 text-[12px]"}
+                          placeholder="显示名，如超高"
+                          value={lv.label}
+                          onChange={(e) => setThinking((t) => {
+                            const levels = t.levels.map((x, xi) => (xi === i ? { ...x, label: e.target.value } : x));
+                            return { ...t, levels };
+                          })}
+                        />
+                        <input
+                          aria-label={"档位发送值 " + (i + 1)}
+                          className={inputClass + " !py-1.5 font-mono text-[12px]"}
+                          placeholder="发送值，如 xhigh"
+                          value={lv.value}
+                          onChange={(e) => setThinking((t) => {
+                            const oldValue = t.levels[i]?.value;
+                            const levels = t.levels.map((x, xi) => (xi === i ? { ...x, value: e.target.value } : x));
+                            const defaultLevel = t.defaultLevel === oldValue ? (e.target.value || null) : t.defaultLevel;
+                            return { ...t, levels, defaultLevel };
+                          })}
+                        />
+                        <button
+                          type="button"
+                          aria-label={"删除档位 " + (i + 1)}
+                          className="shrink-0 px-1 text-[12px] text-red-500"
+                          onClick={() => setThinking((t) => {
+                            const removed = t.levels[i];
+                            const levels = t.levels.filter((_, xi) => xi !== i);
+                            return {
+                              ...t,
+                              levels,
+                              defaultLevel: t.defaultLevel === removed?.value ? null : t.defaultLevel,
+                            };
+                          })}
+                        >
+                          删
+                        </button>
+                      </div>
+                    ))}
+                    <button
+                      type="button"
+                      className="mt-1.5 text-[12px] text-[#0072E3]"
+                      onClick={() => setThinking((t) => ({ ...t, levels: [...t.levels, { label: "", value: "" }] }))}
+                    >
+                      + 添加档位
+                    </button>
+                    <label className="mt-1.5 block text-[11px] text-slate-500">
+                      默认档位：
+                      <select
+                        aria-label="默认思考档位"
+                        className={inputClass + " mt-1 !py-1.5 text-[12px]"}
+                        value={thinking.defaultLevel ?? ""}
+                        onChange={(e) => setThinking((t) => ({ ...t, defaultLevel: e.target.value || null }))}
+                      >
+                        <option value="">不传（用服务商默认）</option>
+                        {thinking.levels.filter((l) => l.value.trim()).map((l, i) => (
+                          <option key={i} value={l.value}>{l.label || l.value} ({l.value})</option>
+                        ))}
+                      </select>
+                    </label>
+                  </>
+                )}
+              </div>
 
               <div className="flex flex-wrap gap-3 text-[12px] text-slate-500">
                 {(['temperature', 'topP', 'presencePenalty', 'frequencyPenalty', 'maxTokens', 'thinkingBudget'] as const).map((key) => (

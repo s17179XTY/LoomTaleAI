@@ -43,6 +43,30 @@ describe('OpenAI 兼容适配器', () => {
     expect('presence_penalty' in body).toBe(false);
   });
 
+  it('思考强度按 reasoning_effort 原样发送（xhigh / max 都可以）', () => {
+    const caps = {
+      temperature: true, topP: true, presencePenalty: true, frequencyPenalty: true,
+      maxTokens: true, contextLength: 64000, thinkingBudget: false, prefill: false, systemRole: false,
+    };
+    const bodyX = buildOpenAIBody(cfg, { ...base, capabilities: caps, thinkingLevel: 'xhigh' });
+    expect(bodyX.reasoning_effort).toBe('xhigh');
+    const bodyN = buildOpenAIBody(cfg, { ...base, capabilities: caps, thinkingLevel: 'none' });
+    expect(bodyN.reasoning_effort).toBe('none');
+  });
+
+  it('没选档位就不发 reasoning_effort；旧的 thinkingBudget 也不会再发 Claude 风格的 thinking 字段', () => {
+    const body = buildOpenAIBody(cfg, {
+      ...base,
+      capabilities: {
+        temperature: true, topP: true, presencePenalty: true, frequencyPenalty: true,
+        maxTokens: true, contextLength: 64000, thinkingBudget: true, prefill: false, systemRole: false,
+      },
+      params: { ...base.params, thinkingBudget: 2048 },
+    });
+    expect('reasoning_effort' in body).toBe(false);
+    expect('thinking' in body).toBe(false);
+  });
+
   it('请求失败时给出 CORS 三因提示', () => {
     const msg = describeFetchError(new TypeError('Failed to fetch'));
     expect(msg).toContain('CORS');

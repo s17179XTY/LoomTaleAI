@@ -79,8 +79,30 @@ export interface ModelParams {
   temperature: number; topP: number; presencePenalty: number; frequencyPenalty: number;
   maxTokens: number; contextLength: number; thinkingBudget: number;
 }
+/** 一个可选的思考强度档位：显示名 + 原样发给 API 的值（例如 显示「超高」→ 发送 xhigh） */
+export interface ThinkingLevel { label: string; value: string }
+/** 每个模型配置自己的思考档位表；不同模型支持的档位不同（Agnes 有 xhigh、DeepSeek 有 max） */
+export interface ThinkingConfig {
+  enabled: boolean;
+  levels: ThinkingLevel[];
+  /** 默认档位；null = 不传，让服务商用模型默认值 */
+  defaultLevel: string | null;
+}
+export const DEFAULT_THINKING_LEVELS: ThinkingLevel[] = [
+  { label: '无', value: 'none' },
+  { label: '低', value: 'low' },
+  { label: '中', value: 'medium' },
+  { label: '高', value: 'high' },
+  { label: '超高', value: 'xhigh' },
+  { label: '最高', value: 'max' },
+];
+export const EMPTY_THINKING: ThinkingConfig = {
+  enabled: false, levels: DEFAULT_THINKING_LEVELS.map((l) => ({ ...l })), defaultLevel: null,
+};
 export interface ModelPresetRecord {
   id: string; providerId: string; model: string; params: ModelParams; capabilities: ModelCapability;
+  /** 缺省＝旧版本配置，按「未启用思考档位」处理 */
+  thinking?: ThinkingConfig;
 }
 export interface ConfigRecord {
   id: string; scope: ConfigScope; refId: string | null; memoryLimit: number;

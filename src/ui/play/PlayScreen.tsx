@@ -63,6 +63,10 @@ export default function PlayScreen() {
   const renameChat = useSession((s) => s.renameChat);
   const deleteChat = useSession((s) => s.deleteChat);
   const dataVersion = useData((s) => s.version);
+  const thinkingLevels = useSession((s) => s.thinkingLevels);
+  const thinkingLevel = useSession((s) => s.thinkingLevel);
+  const setThinkingLevel = useSession((s) => s.setThinkingLevel);
+  const thinkingLabelNow = thinkingLevels.find((l) => l.value === thinkingLevel)?.label ?? null;
   const [memoryOn, setMemoryOn] = useSettingFlag('summaryEnabled', true);
   const showToast = useNav((s) => s.showToast);
   const [editingSummary, setEditingSummary] = useState<string | null>(null);
@@ -71,7 +75,7 @@ export default function PlayScreen() {
   const modsOn = mods.filter((m) => m.enabled && m.content.trim()).length;
 
   const [pageOpen, setPageOpen] = useState(false);
-  const [sheet, setSheet] = useState<'chats' | 'memory' | 'mods' | 'context' | null>(null);
+  const [sheet, setSheet] = useState<'chats' | 'memory' | 'mods' | 'context' | 'thinking' | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   // iOS 長時間聊天黑屏（WebProcess 被回收）：一次只渲染最近 60 條氣泡，往上載入更早的
   const [renderLimit, setRenderLimit] = useState(60);
@@ -170,7 +174,7 @@ export default function PlayScreen() {
     setChats(list.sort((a, b) => b.updatedAt - a.updatedAt));
   }, [cardId]);
 
-  const openSheet = async (kind: 'chats' | 'memory' | 'mods' | 'context') => {
+  const openSheet = async (kind: 'chats' | 'memory' | 'mods' | 'context' | 'thinking') => {
     if (kind === 'chats') await loadChats();
     if (kind === 'mods') setMods(await listMods());
     if (kind === 'context') setInfo(await preview());
@@ -239,6 +243,12 @@ export default function PlayScreen() {
                   <MenuItem label="对话" onClick={() => void openSheet('chats')} />
                   <MenuItem label={`MOD${modsOn > 0 ? ' · ' + modsOn + ' 开' : ''}`} onClick={() => void openSheet('mods')} />
                   <MenuItem label={`记忆${memories.length > 0 ? ' · ' + memories.length : ''}`} onClick={() => void openSheet('memory')} />
+                  {thinkingLevels.length > 0 && (
+                    <MenuItem
+                      label={'思考' + (thinkingLabelNow ? ' · ' + thinkingLabelNow : '')}
+                      onClick={() => void openSheet('thinking')}
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -369,6 +379,7 @@ export default function PlayScreen() {
                 {sheet === 'chats' ? '对话列表'
                   : sheet === 'mods' ? 'MOD（下一轮立刻生效）'
                     : sheet === 'context' ? '上下文占用'
+                    : sheet === 'thinking' ? '思考强度（下一轮生效）'
                       : '记忆库'}
               </div>
               <button type="button" className="dsh-chip" onClick={() => setSheet(null)}>关闭</button>
@@ -516,6 +527,37 @@ export default function PlayScreen() {
                     </button>
                   </div>
                 ))}
+              </>
+            )}
+
+            {sheet === 'thinking' && (
+              <>
+                <div className="mb-2 text-[11px] leading-relaxed text-slate-400">
+                  只列当前模型支持的档位；选中的值会原样发给服务商（reasoning_effort），下一轮回复生效。
+                </div>
+                {[{ label: '使用模型配置默认', value: null as string | null }]
+                  .concat(thinkingLevels.map((l) => ({ label: l.label, value: l.value as string | null })))
+                  .map((opt, i) => {
+                    const active = opt.value === thinkingLevel;
+                    return (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => { void setThinkingLevel(opt.value); setSheet(null); }}
+                        className={'mb-1.5 flex w-full items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-[13px] ' +
+                          (active ? 'border-[#0072E3] bg-[#0072E3]/5 text-[#0072E3]' : 'border-black/10 bg-white text-slate-700')}
+                      >
+                        <span>{opt.label}</span>
+                        <span className="text-[11px] text-slate-400">
+                          {opt.value === null ? (thinkingLabelNow ?? '不传') : opt.value}
+                          {active ? ' ✓' : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                {thinkingLevels.length === 0 && (
+                  <div className="text-[12px] text-slate-400">当前模型没有启用思考档位（到设置 → 模型配置里打开）。</div>
+                )}
               </>
             )}
 

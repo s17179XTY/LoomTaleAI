@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { db, newId } from '../core/storage/db';
-import type { ConfigRecord, MemoryOrigin, MemoryRecord, MessageRecord } from '../core/storage/types';
+import type { ConfigRecord, MemoryOrigin, MemoryRecord, MessageRecord, ThinkingLevel } from '../core/storage/types';
 import {
   DEFAULT_CAPABILITY, DEFAULT_CONTEXT_LIMIT, DEFAULT_CONTEXT_MODE, DEFAULT_PARAMS,
   DEFAULT_SUMMARY_BATCH, DEFAULT_SUMMARY_TRIGGER, SETTING_CONTEXT_LIMIT, SETTING_CONTEXT_MODE,
@@ -19,6 +19,9 @@ import { isAbortError, type ProviderAdapter } from '../core/providers/types';
 import { ensureSeedCard, listCards, loadCardPackage, worldbookOf } from '../core/storage/cardRepo';
 import { findText } from '../core/cards/package';
 import { getActive } from '../core/storage/providerRepo';
+import {
+  availableThinkingLevels, readChatThinkingValue, resolveThinkingLevel, withChatThinkingValue,
+} from '../core/providers/thinking';
 import { displayRules, loadRulesForChat, promptRules } from '../core/storage/regexRepo';
 import { applyRegexRules, stripThink, type RegexRule } from '../core/cards/regex';
 import { addSummary, deleteSummary, listSummaries, toSummaryItems, trimSummaries } from '../core/storage/memoryStore';
@@ -97,6 +100,12 @@ export interface SessionState {
   cardName: string;
   card: CardPackage | null;
   modelLabel: string;
+  /** 當前模型支援的思考檔位（沒啟用＝空陣列，⋮ 菜單就不顯示） */
+  thinkingLevels: ThinkingLevel[];
+  /** 當前對話實際生效的思考檔位（發送值）；null = 不傳 reasoning_effort */
+  thinkingLevel: string | null;
+  /** 設定當前對話的思考檔位；null = 回到模型配置的預設 */
+  setThinkingLevel: (value: string | null) => Promise<void>;
   regexRules: RegexRule[];
   cardUiHtml: string | null;
   memoryCount: number;
@@ -593,6 +602,7 @@ export const useSession = create<SessionState>((set, get) => {
         model: modelName,
         messages: assembled.entries.map((e) => ({ role: e.role, content: e.content, position: e.position })),
         params,
+        thinkingLevel: resolveThinkingLevel(active?.preset.thinking, readChatThinkingValue(chatRow?.vars)) ?? undefined,
         capabilities,
         signal: controller.signal,
       })) {
@@ -740,6 +750,8 @@ export const useSession = create<SessionState>((set, get) => {
     cardName: '',
     card: null,
     modelLabel: 'mock 模拟模型',
+    thinkingLevels: [],
+    thinkingLevel: null,
     regexRules: [],
     cardUiHtml: null,
     memoryCount: 0,
@@ -785,6 +797,8 @@ export const useSession = create<SessionState>((set, get) => {
       cardUiHtml: null,
       regexRules: [],
       modelLabel: 'mock 模拟模型',
+      thinkingLevels: [],
+      thinkingLevel: null,
       });
     },
 
@@ -839,6 +853,9 @@ export const useSession = create<SessionState>((set, get) => {
         }
       }
       const activePreset = await getActive();
+      const thinkingCfg = activePreset?.preset.thinking;
+      const thinkingLevels = availableThinkingLevels(thinkingCfg);
+      const thinkingLevel = resolveThinkingLevel(thinkingCfg, readChatThinkingValue(chat.vars));
       const rules = await loadRulesForChat(chat.id, card);
       const memories = await listSummaries(chat.id);
       const inFlight = get().streaming || get().summarizing;
@@ -847,6 +864,8 @@ export const useSession = create<SessionState>((set, get) => {
         cardId,
         card,
         modelLabel: activePreset ? activePreset.provider.label + ' · ' + activePreset.preset.model : 'mock 模拟模型',
+        thinkingLevels,
+        thinkingLevel,
         cardName: card.json.name,
         chatId: chat.id,
         // 正在生成时不要把画面重设：draft / streaming 必须原样留着；
@@ -895,7 +914,27 @@ export const useSession = create<SessionState>((set, get) => {
 
     refreshModelLabel: async () => {
       const active = await getActive();
-      set({ modelLabel: active ? active.provider.label + ' · ' + active.preset.model : 'mock 模拟模型' });
+      const cfg = active?.preset.thinking;
+      const chatId = get().chatId;
+      const chat = chatId ? await db.chats.get(chatId).catch(() => undefined) : undefined;
+      set({
+        modelLabel: active ? active.provider.label + ' · ' + active.preset.model : 'mock 模拟模型',
+        thinkingLevels: availableThinkingLevels(cfg),
+        thinkingLevel: resolveThinkingLevel(cfg, readChatThinkingValue(chat?.vars)),
+      });
+    },
+
+    setThinkingLevel: async (value: string | null) => {
+      const { chatId, thinkingLevels } = get();
+      if (!chatId) return;
+      const valid = value && thinkingLevels.some((l) => l.value === value) ? value : null;
+      const chat = await db.chats.get(chatId);
+      if (!chat) return;
+      await db.chats.update(chatId, {
+        vars: withChatThinkingValue(chat.vars, valid),
+        updatedAt: Date.now(),
+      });
+      set({ thinkingLevel: valid });
     },
 
     restartSummary: () => {
@@ -1030,6 +1069,10 @@ export const useSession = create<SessionState>((set, get) => {
       if (!card) return;
       const rules = await loadRulesForChat(chatId, card);
       const memories = await listSummaries(chatId);
+      const activePreset = await getActive();
+      const thinkingCfg = activePreset?.preset.thinking;
+      const thinkingLevels = availableThinkingLevels(thinkingCfg);
+      const thinkingLevel = resolveThinkingLevel(thinkingCfg, readChatThinkingValue(chat.vars));
       const recoveredPath = await recoverPartialReply(
         chatId,
         await pathToLeaf(chatId, chat.currentLeafId),
@@ -1037,6 +1080,8 @@ export const useSession = create<SessionState>((set, get) => {
       );
       set({
         ready: true, cardId: chat.cardId, card, cardName: card.json.name, chatId,
+        thinkingLevels,
+        thinkingLevel,
         messages: recoveredPath,
         regexRules: displayRules(rules),
         cardUiHtml: card.json.ui?.entry ? findText(card, card.json.ui.entry) ?? null : null,
