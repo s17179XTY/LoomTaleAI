@@ -33,6 +33,7 @@
 3. **卡片是数据，不是代码**：`src/core/` 四个内核不得 import React；`src/ui/` 不得出现提示词拼接与 HTML 解析。
 4. **`messages.raw` 一旦落库永不修改**；正则 / CSS / 渲染规则的变化只影响展示层（每次现算）。
 5. **卡片内置页必须跑在 `<iframe sandbox="allow-scripts">`**：不给 same-origin、CSP 断网，一切经 postMessage 桥。
+   断网是安全目标；当前浏览器仍存在 WebRTC / 预连接等已知隔离缺口（见 §9），不得宣称已实现完整网络隔离。
 6. **不引第三方模型 SDK**。
 7. 模型由用户自己接；直连失败要给出「CORS / 网络 / Base URL」三种可能。
 8. **服务器零知识**：`worker/` 不得有解密代码、日志不得输出 `ciphertext`；
@@ -47,7 +48,7 @@
                           window.ts（窗口/成对规则/摘要覆盖前缀）、summaryPlan.ts（压哪几对、怎么分组）、
                           summarize.ts（摘要压缩请求与解析）
     src/core/render/      渲染内核：思维链/记忆/选项提取、白名单清洗、渲染管线
-    src/core/providers/   适配内核：OpenAI 兼容、Anthropic、SSE 解析、mock、能力矩阵、默认参数
+    src/core/providers/   适配内核：OpenAI 兼容、Anthropic、SSE 解析、stream.ts（首字前重试）、mock、能力矩阵
     src/core/storage/     存储内核：Dexie schema、卡片仓库(zip)、摘要库(memoryStore)、备份、seed、
                           migrate.ts（旧记忆一次性清理）、modRepo.ts（MOD）、image.ts（图片校验与压缩）
     src/core/cards/       卡片规格(spec.ts)、zip 打包(package.ts)、酒馆 PNG 卡互转、模板引擎、沙箱桥、正则
@@ -73,7 +74,7 @@
 
     npm run d1:migrate:local                       # 建本机 D1（在 .wrangler/state，已 gitignore）
     npm run worker:dev                             # 本机起 Worker（http://127.0.0.1:8787）
-    node worker/smoke.mjs                          # 对 wrangler dev 打端到端冒烟（31 项）
+    node worker/smoke.mjs                          # 对 wrangler dev 打端到端冒烟（当前 29 项）
     node worker/scripts/mint-invite.mjs "给 alice"  # 旧写法：产生邀请码 + 打印要手动执行的 SQL
     node worker/scripts/mint-invite-http.mjs "给 alice" [有效天数]  # 一键走线上 admin API 生成（自动读 .env.local / shots/admin-secret.txt 的 ADMIN_SECRET）
 
@@ -85,22 +86,34 @@
 
 ### 部署（两个都做，顺序不能反）
 
+Worker 与 Pages 独立发布。先确认本次提交的自动部署记录；**GitHub push 成功或 CI 通过不等于已上线**。
+`.github/workflows/ci.yml` 只安装、测试、构建，不负责部署。2026-11-01 本轮未观察到自动部署触发，已按下列流程补齐。
+仅改前端时可复用已验证的 Worker；两边都改时先 Worker + 冒烟，再前端。纯文档变更无需重新部署运行时。
+
     # 1) Worker（改了 worker/ 才需要）
     $env:CLOUDFLARE_ACCOUNT_ID='1e97aa4de19bc68f8a56272117616e6b'
     wrangler deploy --config worker/wrangler.jsonc
     $env:SMOKE_BASE='https://dsh-sync-api.s17179xty.workers.dev'; $env:ADMIN_SECRET=(Get-Content shots\admin-secret.txt).Trim()
-    & "C:\Program Files\nodejs\node.exe" worker/smoke.mjs        # 31 项，必须全过
+    & "C:\Program Files\nodejs\node.exe" worker/smoke.mjs        # 当前 29 项，必须全过
 
     # 2) 前端（Pages）
-    # 先确认 .env.local 的 VITE_SYNC_API 指向正式 Worker，再 build，否则线上会连本机
-    Set-Content .env.local "VITE_SYNC_API=https://dsh-sync-api.s17179xty.workers.dev`nADMIN_SECRET=<secret>" -NoNewline
-    npm run build
-    wrangler pages deploy dist --project-name air-roleplay --branch main --commit-dirty=true
-    # 收工：把 .env.local 改回 http://127.0.0.1:8787（.env.local 已 gitignore，不会进提交）
+    # 临时覆盖构建变量，保留 .env.local 及其中的本机地址与秘密
+    $previousSyncApi = $env:VITE_SYNC_API
+    try {
+        $env:VITE_SYNC_API='https://dsh-sync-api.s17179xty.workers.dev'
+        npm.cmd run build
+        if ($LASTEXITCODE -ne 0) { throw '构建失败，禁止发布' }
+        wrangler pages deploy dist --project-name air-roleplay --branch main --commit-dirty=true
+    } finally {
+        $env:VITE_SYNC_API = $previousSyncApi
+    }
 
     线上：https://air-roleplay.pages.dev （每次部署会给一个新的 <hash>.air-roleplay.pages.dev）
     Worker：https://dsh-sync-api.s17179xty.workers.dev
     admin secret：`shots/admin-secret.txt`（shots/ 已 gitignore）
+
+发布后核对 Cloudflare 版本/部署记录、正式域名实际加载的带 hash 资源，以及本地和线上 UI 探针。
+不要只凭部署命令退出码推断浏览器已加载新版；不得把 ADMIN_SECRET、真实模型密钥或完整测试账号 token 写进文档、提交或最终报告，验证日志对外展示前应遮蔽秘密。
 
 ## 5. 每次改完必须做的四件事
 
@@ -271,6 +284,21 @@
 | 模型配置要能按「該模型支援哪些檔位」設思考強度（Agnes：none/low/medium/xhigh；DeepSeek：none/low/high/max；有些模型 high 就是 max） | 每個模型配置自帶一張可編輯的「檔位表」＝顯示名 + 發送值（可不同 → 支援 high→max 映射），另有預設檔位（可選不傳）。聊天頁 ⋮ 菜單只顯示當前模型支援的檔位，選擇存在當前對話的 `chat.vars.__thinkingLevel`，換模型自動失效回退預設。 |
 | OpenAI 兼容請求不要把 Claude 的 thinking 欄位發出去 | `openai.ts` 移除舊的 `body.thinking={type,budget_tokens}`，改成 `reasoning_effort: <發送值>`（只在這輪解析出有效檔位時才帶；不傳＝服務商預設）。Claude 原生仍走 anthropic.ts 的 budget_tokens，不受影響。 |
 
+### 2026-11-01：资料保护、PNG 封面与流式断线
+
+以下规则取代前面历史记录中同名行为的旧描述。
+
+| 现象 | 原因 | 当前处理 |
+|---|---|---|
+| PNG 卡导出变白 | 实际封面可能是 JPEG 或内置 SVG，旧导出只找 PNG；文件名也可能与真实格式不符 | 按图片字节识别并转换实际封面；仅无封面时用透明图。丢失封面、解码失败或超限一律明确报错，不能静默垫白图 |
+| 分支混入别的摘要、删除后又自动出现 | 旧覆盖判断只看前缀，自动合并会删除共享条目 | `summariesForPath` + 精确消息 ID 覆盖；删除摘要留下 `origin: deleted` 的空内容覆盖标记；自动合并停用 |
+| 固定提示词太长却仍发送 | 只裁历史不能解决固定条目超预算 | 在发送前拒绝并保留本轮输入；历史裁剪按 `sourceMessageId` 定位，不用条目 ID 猜消息 ID |
+| 备份导出泄露密钥、恢复旧备份覆盖本机凭据 | 全表导出/恢复把秘密一并复制 | 普通 JSON 备份排除 `apiKey` / `extraHeaders`；恢复保留可对应的本机凭据，无法对应且可能丢失密钥时在清表前中止 |
+| 卡片正则让聊天卡死 | 原生 RegExp 可发生灾难性回溯 | RE2JS + 编译/匹配/输出限制；不兼容与超限规则跳过并提示，不改 `messages.raw` |
+| 断线后半条回复显示为完成 | EOF 被当作结束，没检查模型的终止事件 | OpenAI / Anthropic 必须收到终止标记；提前 EOF、读异常、格式损坏显式报错，正文保存为 incomplete |
+| 首字前短暂失败直接结束 | 没有可取消的恢复流程 | `streamWithRetry` 最多重试两次（1s、2s）；收到任何正文或思考内容后禁止自动重发。半条回复通过新分支重新生成，旧原文保留 |
+| 卡住或重试时按停止仍继续请求 | 等待读取或退避未响应取消 | SSE 读取与重试等待都监听 AbortSignal；90 秒无字节超时释放读取。TimeoutError 不是使用者取消，不能静默按成功处理 |
+
 ## 7. 数据模型与关键规则
 
 - `messages` 是**树**（`parentId` + `chats.currentLeafId`）：重新生成 = 挂第二个孩子，回溯 = 把 currentLeafId 指回历史节点。
@@ -304,8 +332,9 @@
   「条」= user 与 assistant 各算一条，**不含本轮输入**；窗口边界**永不切开一个交换**（向外扩）。
 - **记忆库 = 摘要库**（`memories` 表，`tier: 'summary'`）。旧的 `recent` / `permanent` 只在迁移期存在
   （`migrate.ts` 逐条删除 + `memorySchema` 标记，只跑一次）。
-- **已压成摘要的消息不再进提示词**：窗口从「最后一条摘要覆盖的消息」之后算起（`coveredEndIndex`）。
-  这是第三轮最关键的一条——否则「原文 + 摘要」双份注入、越压越大。
+- **已压成摘要的消息不再进提示词**：`summariesForPath()` 验证摘要确实属于当前消息分支，
+  `coveredMessageIds()` 只移除明确覆盖的消息，不能把两个摘要之间尚未压缩的原文一起删掉。
+  新摘要保存完整 `messageIds`；缺少范围证明的旧 `origin: merged` 条目留在库中，但不注入。
 - **什么时候压**（两个触发取先到者）：
   ① 交换掉出窗口（`recent` 模式必须压，否则那段直接丢失）；
   ② **上下文占用 ≥ `settings.summaryTriggerPercent`**（默认 90，可设 50–92）。
@@ -317,10 +346,12 @@
   （`maxChars = SUMMARY_MAX_CHARS × N`）。
 - all 模式靠 assemble 预算裁剪，裁完按**整对**回退（`trimHistoryToExchanges`），被裁的那段进摘要库，
   不能出现「没进提示词、也没进摘要」的黑洞。
-- **压缩结果不能比原文长**：模型摘要 / 本地骨架 / 原文保留（`origin: 'verbatim'`）三者取最短；
-  都不更短就保留原文。**绝不为了「压成一句」而把 1 个字膨胀成一整句。**
-- `SUMMARY_MAX_CHARS=200`（单对）/ `SUMMARY_KEEP=100` / `SUMMARY_MERGE_BATCH=10`（超上限时最老 10 条本地合并；
-  合并条目上限是 `200×10`，**不能按单对的 200 字截断**——它是唯一的历史载体）。
+- **摘要必须估算更省 token 才替换原文**：模型成功且结构完整时，比较模型摘要与原文；
+  本地骨架不能挤掉有效的模型摘要。模型失败的兜底路径才比较骨架与原文，否则保留原文（`origin: verbatim`）。
+- `SUMMARY_MAX_CHARS=200`（单对）；**`trimSummaries()` 当前不做自动合并**，以免删除其他分支共享或人工编辑的摘要。
+  `SUMMARY_KEEP=100` / `SUMMARY_MERGE_BATCH=10` 仍是旧常量，不能据此断言数据库有 100 条硬上限。
+- 删除摘要时保留 `origin: deleted` 的空内容覆盖标记；`listSummaries()` 不显示它，`listSummaryCoverage()` 用它防止自动重新摘要。
+  新生成摘要序列化超过 160 KiB 时暂不写入，原始消息保留；不得靠截断制造无法同步或丢失内容的摘要。
 - 失败：连续 `SUMMARY_FAIL_LIMIT`（3）次 → 退化为本地骨架摘要（`origin: 'local-skeleton'`），UI 会标出来。
 - `settings.summaryEnabled`（默认开）；压缩期间 `summarizing = true`，**禁止发送**。
 
@@ -343,7 +374,7 @@
   `record.coverAssetId` / `record.avatarAssetId`（**保存时两栏都要沿用**，否则整笔覆盖会丢）。
   `loadCardPackage` 会用 record 引用回填 card.json 里缺失/失效的图片字段（只改内存、不写库）。
   界面解析走 `ui/cards/cardAssets.ts`：path 全等 → basename → 大小写兜底，**头像缺失回退封面**。
-  卡片列表的封面是**整卡通栏大图**（16:10），不是小方块。导出卡片**默认不含图**（询问后可含）；「导出全部数据」的备份一定带图。
+  卡片列表的封面是**整卡通栏大图**（16:10）。**ZIP** 导出默认不含图（询问后可含），**PNG** 导出与普通全量备份包含素材。
   **blob 加密 v2**：fileKey 由 `HKDF(DEK, blobId)` 决定性命名（不再随机），上传带 `replace=1` 覆写 KV；
   解密先试旧 fileKey 再试 v2；解不开的标 `broken` 跳过、`migrateBlobKeys` 用本地明文自愈。详见 §6 第四轮。
   校验在 `src/core/storage/image.ts`：magic byte 白名单（PNG/JPEG/GIF/WebP）、**拒绝 SVG**、
@@ -357,7 +388,8 @@
   OpenAI 兼容走 `reasoning_effort`（`availableThinkingLevels` / `resolveThinkingLevel` / chat.vars 讀寫在 `core/providers/thinking.ts`）；
   聊天 ⋮ 菜單與模型配置頁都可調。舊 preset 沒有 thinking 欄位＝未啟用。
 - **PNG 卡**：卡片列表「导出」可选 ZIP / PNG。PNG 同时含酒馆标准 `chara` 与本应用私有 `dsh_card`
-  （整包 zip base64，含互动页/世界书），导入优先读私有块；没有 PNG 封面时用 1×1 透明底图，仍可导出。
+  （整包 zip base64，含互动页/世界书/素材），导入优先读私有块。按字节识别实际封面，JPEG/WebP/GIF 与完全匹配的内置 SVG 转为 PNG；
+  仅本来没有封面时用透明底图，其他 SVG、丢失引用、损坏图片明确拒绝。不能只信 `.png` 扩展名；`exportDshPng()` 是异步接口。
 - **「清空本机所有数据」= 真全清**（wipeAllLocalData）：删除所有账号的 IndexedDB、清 dsh-sync-*、
   重置模块层状态并重载；被其它分页占用而删不掉时回 failed，**绝不能清 token 还报成功**。
   云端数据不动；内置示范卡会在下次进入时自动重建（确认框要写清楚）。
@@ -371,9 +403,33 @@
   - 「以本机为准」= **拍快照 → 归零游标拉一遍（拿 rev）→ 用快照盖回去 → 推上去**（四步，少了第三步就白做）。
   - 冲突面板（`ConflictPanel`）能解密查看被覆盖的那一版，也能「用这一版覆盖回去」（会同步对齐 rev）。
 
+### 7.5 流式连接与安全重试（2026-11-01）
+
+- OpenAI / Anthropic 共用 `core/providers/stream.ts`：收到任何正文或思考内容前，暂时网络错误、408/429/5xx 最多自动重试两次，等待 1 秒、2 秒。
+  认证/配置错误不自动重试；原请求的模型、消息、参数与信号不变，不新建用户消息。
+- **收到内容后禁止自动重发**：这些协议没有可靠续传偏移；不得把重新生成宣传为断点续写。
+  提前 EOF、读取异常、损坏数据均报错；有正文时存成 `incomplete`，没正文时存成 `error`，解锁输入并提供「重新生成」。
+  重新生成创建新的助理分支，旧 `messages.raw` 保留。
+- SSE 必须按完整事件解析，支持多行 data、CR/LF/CRLF、跨分片 UTF-8；没有空行分隔的尾部不得当作完整事件。
+  OpenAI 的 `finish_reason` / `[DONE]` 或 Anthropic 的 `message_stop` 才是正常结束，EOF 本身不是。
+- `parseSSE()` 收到响应头后，等待读取连续 90 秒无任何字节会抛 `TimeoutError`；心跳也重置计时。
+  AbortSignal 必须取消正在等待的 reader 和重试计时器，并释放连接。`TimeoutError` 不属于使用者主动取消。
+- **范围限制**：90 秒是流式读取的空闲超时，不是总请求时限；等待响应头、读取 HTTP 错误正文目前没有同等超时。
+
+### 7.6 导入、正则与备份的默认保护
+
+- ZIP：压缩包 ≤16 MiB、单条目 ≤16 MiB、解压总量 ≤32 MiB、≤256 个文件；验证目录、路径、大小与 CRC。
+  PNG：文件 ≤48 MiB，标准文本块与私有卡包另有上限；损坏或过大私有块不得悄悄退化成缺失互动页的标准卡。
+- 正则：固定 RE2JS 2.9.1，不回退到原生回溯引擎。最多尝试 32 条已启用且非空的规则，模式/替换各 ≤256 字符，
+  另有重复计数、编译程序大小、匹配工作量与最坏输出限制。不兼容语法或超限时跳过并提示，原文不改。
+- `exportAll()` 输出**未加密 JSON**，包含对话和素材，`secretsIncluded: false`，排除 API Key / 额外请求头；不能描述成加密备份。
+  恢复在清表前保护本机凭据：同 ID、协议、地址对应时保留本机现有秘密；无法对应且有丢失风险时中止。
+  旧版带秘密的备份可以恢复到空设备，但不得覆盖本机已有的密钥。
+
 ## 8. 测试基线
 
-改之前先跑一遍确认基线：**63 个测试文件 / 464 个用例全绿**，构建通过。
+2026-11-01 运行时代码 `12a74eb` 的已验证基线：**65 个测试文件 / 551 个用例全绿**，构建通过，GitHub CI 通过。
+完整测试使用 Node.js 24（含 `node:sqlite`）；现有 `.nvmrc` 为 22，使用版本管理器时需留意。改代码前仍要重跑基线，不把快照当作永久保证。
 
 关键回归测试：
 - 装配顺序 / 世界书触发 / 正则替换 / 白名单清洗（含 XSS）/ 卡片 zip 往返 / 酒馆卡互转 / 卡片自愈 / 草稿态不落库 / 布局约束。
@@ -381,9 +437,10 @@
 - 会话：**「停止」在任何时刻按下都要生效**、**第一个字之前停止要撤回讯息并回填输入框**、
   **「重新生成」不得多插使用者讯息**、**「从这里重开」会自动生成**、生成期间输入框锁住、
   `init()` 幂等（切页面不被截停）、换库后 `reload()`。
-- 上下文与摘要：**窗口不切开一个交换（向外扩）**、半对不压、**已压摘要的前缀不再进提示词**、
+- 上下文与摘要：**窗口不切开一个交换（向外扩）**、半对不压、**只排除当前分支已被摘要覆盖的消息**、
   **攒够 N 对合成 1 条**（`summaryPlan.test.ts`：没到阈值只压窗口外、余数留到下一轮、达阈值从最老开始压）、
-  **多段输出能按 `### n` 拆开**、**压缩结果不比原文长（verbatim 兜底）**、连续失败退化为骨架、库上限 100 与合并 10。
+  **多段输出按 `### n` 编号对应，缺段/重复/不完整不能错位**、有效模型摘要不被骨架挤掉、verbatim 兜底；
+  不同分支摘要不互串，删除覆盖标记不复活，自动合并停用，大摘要不生成无法同步的记录。
 - 后端：**D1 单语句绑定参数 ≤100**（`withD1ParamLimit` 代理 + 60 笔 pull 回归）。
 - 同步：加解密往返与 AAD 防搬移、恢复码 round-trip、outbox 三条写入路径、rev 递增与冲突副本、墓碑、
   **秘密字段不上云的金丝雀**、**拉取远端不得清掉本机的 apiKey / 明文**、**两边都有资料的取舍四步**、两装置端到端一致。
@@ -395,7 +452,11 @@
 - 上下文/压缩：**预算=完整 contextLength（不减去 maxTokens）**、模型配置 maxTokens>contextLength 有警告；
   **自定义 50% 阈值压到 35%**、**任何路径都攒满 N 对才压**、一次最多 12 对。
 - iOS 自保：**被系统中断后 chat.vars 里的半条回复会补成 incomplete 讯息**；聊天页默认只渲染最近 60 条。
-- PNG 卡：**本应用完整 PNG 往返保留互动页/世界书**、无 PNG 封面也能导出。
+- PNG 卡：**完整往返保留互动页/世界书/素材**、JPEG 字节即使叫 `.png` 也能转换、内置 SVG 封面有真实像素；
+  检查 CRC / IEND / 私有块截断 / 大小上限，失败不能静默导出白图或丢互动页。画布转换还需真实浏览器验证。
+- 流式：`providers/sse.test.ts` 与 `providers/stream.test.ts` 覆盖分片/中文/多行、提前 EOF、读异常、重试次数、取消和超时；
+  `useSession.test.ts` / `PlayScreen.test.tsx` 守住半条原文不可变、未完成状态、直接重试与用户消息不重复。
+- 备份：导出不带秘密、同服务商恢复保留凭据、无法对应时在清表前中止；正则不回溯卡死、不兼容规则有提示。
 - 思考强度：**只显示模型支援的檔位**、**顯示名/發送值可分開（high→max 映射）**、**換模型後失效回退預設**、
   **OpenAI 兼容只發 reasoning_effort、不再發 Claude 的 thinking 欄位**。
 - 加密/同步：**blob v2 决定性命名**（同内容重复加密都能解）、**旧 fileKey 兼容**、**坏 blob 標 broken 不炸同步**、
@@ -410,14 +471,16 @@
 
 ### 现在的状态
 
-- 第三～七轮（修復＋思考檔位）的提交：见 `git log`（同步 500、摘要语义、unlocked、卡片图/头像、UI、blob v2 加密层、
-  真清空本机资料、额度/错误分类、上下文口径与压缩目标、iOS 中断回复保留、PNG 卡）。
-- 线上：前端 https://65239202.air-roleplay.pages.dev （别名 `air-roleplay.pages.dev`）；
-  Worker https://dsh-sync-api.s17179xty.workers.dev （version `9f011096-82e0-4a5c-b46a-b1e107c776be`，本輪未改 worker）。
-- 测试 63 档 / 464 例全绿；build 无错；两个浏览器探针本地+线上 pass:true；`shots/check-round6.mjs`（上下文口径/PNG/设置文案）
-  与 `shots/check-thinking.mjs`（模型配置档位表 + 聊天 ⋮ 思考菜单）本地+线上 pass；
-  另有账号端到端、多装置、清空本机数据三支浏览器探针（shots/，gitignore）本地/线上验证。
-  账号/同步端到端探针 `shots/e2e-account.mjs`、多装置探针 `shots/e2e-multidevice.mjs` 本地与线上都全过。
+- **2026-11-01 快照**：`6d75b66` 修复 PNG 封面与多项资料保护，`12a74eb` 修复流式断线，两笔已推送 `main`。
+- 前端 https://4609f64e.air-roleplay.pages.dev （正式别名 https://air-roleplay.pages.dev）；
+  Worker https://dsh-sync-api.s17179xty.workers.dev （version `ffe8e055-95d7-4ee7-9f59-8271a3c070c8`）。
+  本轮未观察到 push 触发自动部署，已手动补齐 Worker 与 Pages；正式域名的资源已核对包含新流式逻辑。
+- **65 档 / 551 例全绿、build 通过**；[GitHub CI 通过](https://github.com/s17179XTY/AIRoleplay/actions/runs/41281393313)。
+  两个已跟踪 CDP 探针在本地及线上均 `pass: true`；线上 Worker 冒烟 29 项通过。
+- 本轮额外在隔离 Chrome 390×844 中模拟首字前 503、半途 EOF、重新生成与重试等待中停止，验证原文/分支/用户消息数量，全部通过；
+  内置 SVG 封面的 PNG 实际导出/导入、正则跳过提示、账号解锁与双设备基本同步也在隔离浏览器验证。
+  这些是 Chrome 证据，**不是 iOS/WebKit 或并发写入安全的验收**。测试始终使用独立 profile，不用日常浏览器资料。
+- `shots/` 下临时探针与截图被 gitignore，新的 checkout 不保证有这些文件；可依已跟踪的 `scripts/cdp-ui-check*.mjs` 与测试重建夹具。
 - 规格与计划：
   `docs/superpowers/specs/2026-10-15-context-summary-mod-images-design.md`、
   `docs/superpowers/plans/2026-10-15-context-summary-mod-images.md`
@@ -427,7 +490,7 @@
 
 1. **内置卡的提示词措辞没动**，卡片版本也没再升 —— 因为再升一次会**第二次强制覆盖**使用者手改过的内置卡。
    如果使用者抱怨内置卡的「记忆结构定义」和现在的摘要库对不上，先问他要不要覆盖。
-2. **「以云端为准」时本地被覆盖的那一版没有留档**。现在 `syncConflicts` 里存的只有「推送被拒、服务器赢」的那一版。
+2. **「以云端为准」时本地被覆盖的那一版没有留档**。`syncConflicts` 主要保存推送覆盖时服务器回传的旧版，不代表 pull 覆盖前也会保存本机副本。
    要做的话：在 pull 覆盖前把本地行抓成副本塞进 `syncConflicts`。
 3. **摘要质量只靠提示词**，没有评估集：`verbatim` 兜底只保证「不膨胀」，不代表摘要一定记得好。
    如果使用者说「摘要记得不对」，先看 `summarize.ts` 的提示词与 `SUMMARY_MAX_CHARS`，再看
@@ -437,15 +500,23 @@
 6. 探针脚本的 CDP 截图在 `shots/`（已 gitignore）；重跑同一 profile 会累积资料，断言都写成「存在」。
 7. **旧账号里已损坏的「使用者上传图」只能重传一次**：v2 自愈需要本地有明文；如果本机也清过数据，
    封面/头像就真的救不回来（平台内建互动页/世界书会由 `ensureSeedCard` 补回）。提醒使用者重新上传即可。
-8. **免费方案的 D1 查询上限**：一次 push 20 笔约 80+ 条语句，官方「免费 50 条/次调用」可能超；
-   若线上 push 开始 500，先把 worker/src/sync.ts 的 MAX_PUSH_BATCH 与 engine.ts 的 PUSH_BATCH 一起降到 8。
-   （本次线上实测 20 笔可跑通，说明账号在付费/限额更高的方案上，所以没降。）
+8. **D1 请求额度与批次大小**：push 一批会发出多条 SQL，`node:sqlite` 不能替代真实 Worker 的套餐限额验证。
+   如需调整批次，`worker/src/sync.ts` 的 `MAX_PUSH_BATCH` 与 `engine.ts` 的 `PUSH_BATCH` 必须保持一致。
+   不凭一次请求成功推断账号套餐，也不把旧文档的额度数字当成当前保证。
 9. **changes 表永不裁剪**：新设备首同步请求数随历史线性增长（一次最多 20 页），长期要加按 (kind,id) 压缩。
+10. **跨设备并发覆盖尚未完全解决**：删除仍发送 `baseRev: 0`、服务端不比较删除版本；更新仍按到达顺序覆盖，
+    并发更新也可能影响额度计数。正常双设备同步通过不代表这些竞态已修复，不能宣称无损冲突处理。
+11. **沙箱网络隔离仍有缺口**：CSP 先于卡片解析、宿主 frame/img 策略与清洗已加强，但 WebRTC、预连接等通道仍需处理。
+    不以 JS 覆写网络 API 或增加一条 CSP 就宣称彻底隔离；当前只建议可信卡片。
+12. **摘要不再自动合并**：条目会增长；旧 merged 摘要缺少分支范围证明时不注入，但数据库条目仍保留。
+    不能为恢复旧的 100 条上限而重新启用会删除共享摘要的逻辑。
+13. **零引用 blob 暂不自动回收**：D1 引用与 KV 删除没有联合事务；为避免并发新引用丢素材，保留零引用素材并继续计入额度。
+14. **流式超时范围有限**：90 秒无字节超时只覆盖响应头后的 SSE 读取；响应头等待和 HTTP 错误正文读取仍可能长时间等待。
 
 ### 修 bug 的标准流程
 
 1. 先复现：能写测试就**先写一个会失败的测试**（`npm run test -- <file>`）。
 2. 改最小的那一处；改完 `npm run test` + `npm run build`。
 3. UI 改动 → 起 dev + headless Chrome，跑 `scripts/cdp-ui-check2.mjs`（本地），必要时也跑线上。
-4. 提交（中文、说明「为什么」）→ 部署两个（见 §4）→ 再对线上跑一次探针。
+4. 提交（中文、说明「为什么」）→ 按用户要求推送 → 核对自动部署，必要时按 §4 发布受影响的运行时部分 → 对线上跑探针。纯文档不用重新部署。
 5. 把新踩到的坑补进 §6。
