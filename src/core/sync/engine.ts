@@ -144,7 +144,7 @@ export async function pushPending(
   }
 
   for (const conflict of result.conflicts) {
-    // 超過 64 KiB 的衝突版本伺服器不會回傳內容，只回報
+    // 无法解密的旧版本不阻断其他记录，能解密的完整密文保存在本机。
     if (!conflict.serverCiphertext) continue;
     try {
       const decoded = await decryptEnvelope(ctx.dek, conflict.kind, conflict.id, conflict.serverCiphertext);

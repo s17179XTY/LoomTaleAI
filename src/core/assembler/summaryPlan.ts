@@ -1,5 +1,5 @@
 import { estimateTokens } from './budget';
-import { buildExchanges, coveredEndIndex, type Exchange } from './window';
+import { buildExchanges, coveredMessageIds, type Exchange } from './window';
 
 /**
  * 摘要压缩的「压哪几对、怎么分组」纯逻辑（不碰数据库、不调模型）。
@@ -17,6 +17,7 @@ export interface PlanMessage {
 }
 
 export interface PlanSummary {
+  fromMessageId?: string;
   toMessageId?: string;
 }
 
@@ -58,11 +59,18 @@ export function planSummaryGroups(input: SummaryPlanInput): SummaryPlan {
   const { path } = input;
   if (path.length === 0) return EMPTY;
 
-  const coveredEnd = coveredEndIndex(path, input.summaries);
+  const covered = coveredMessageIds(path, input.summaries);
   const idxOf = new Map(path.map((m, i) => [m.id, i]));
   const windowSet = new Set(input.windowIds);
-  const candidates = buildExchanges(path.map((m) => ({ id: m.id, role: m.role })))
-    .filter((ex) => (idxOf.get(ex.ids[0]) ?? -1) > coveredEnd);
+  const exchanges = buildExchanges(path.map((m) => ({ id: m.id, role: m.role })));
+  const firstUncovered = exchanges.findIndex((ex) => ex.complete && ex.ids.every((id) => !covered.has(id)));
+  if (firstUncovered < 0) return EMPTY;
+  const candidates: Exchange[] = [];
+  for (const ex of exchanges.slice(firstUncovered)) {
+    // 不跨过已覆盖区间合并，避免覆盖后面已经人工编辑的摘要。
+    if (!ex.complete || ex.ids.some((id) => covered.has(id))) break;
+    candidates.push(ex);
+  }
   if (candidates.length === 0) return EMPTY;
 
   const pairTokens = (ex: Exchange): number => ex.ids.reduce((sum, id) => {

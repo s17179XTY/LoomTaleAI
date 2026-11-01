@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CardRecord } from '../../core/storage/types';
 import { deleteCard, ensureSeedCard, listCards, loadCardPackage, saveCardPackage } from '../../core/storage/cardRepo';
 import { packCard, unpackCard } from '../../core/cards/package';
-import { exportDshPng, importAnyPng } from '../../core/cards/stCard';
+import { exportDshPng, importAnyPng, MAX_PNG_CARD_BYTES } from '../../core/cards/stCard';
 import { useNav } from '../../state/useNav';
 import { useSession } from '../../state/useSession';
 import { useData } from '../../state/useData';
@@ -56,6 +56,7 @@ export default function CardListScreen() {
   const onImport = async (file: File) => {
     setBusy(true);
     try {
+      if (file.size > MAX_PNG_CARD_BYTES) throw new Error('卡片文件过大，文件上限为 48 MB');
       const bytes = await readFileBytes(file);
       const lower = file.name.toLowerCase();
       // PNG 一律先試本應用私有區塊（完整互動頁也能還原），沒有才按酒館卡解析
@@ -79,14 +80,18 @@ export default function CardListScreen() {
   };
 
   const onExportZip = async (cardId: string, name: string) => {
-    const pkg = await loadCardPackage(cardId);
-    if (!pkg) return;
-    setExportOpen(null);
-    // 默认不含图片（避免夹带文件、也避免把包撑大）；备份走「导出全部数据」那条路，一定会带图
-    const includeAssets = pkg.assets.length > 0
-      ? window.confirm(`导出「${name}」\n\n确定 = 含 ${pkg.assets.length} 张图片\n取消 = 不含图片（推荐，包更小）`)
-      : false;
-    downloadBytes(packCard(pkg, { includeAssets }), name + '.card.zip', 'application/zip');
+    try {
+      const pkg = await loadCardPackage(cardId);
+      if (!pkg) throw new Error('找不到这张卡片');
+      setExportOpen(null);
+      // 默认不含图片（避免夹带文件、也避免把包撑大）；备份走「导出全部数据」那条路，一定会带图
+      const includeAssets = pkg.assets.length > 0
+        ? window.confirm(`导出「${name}」\n\n确定 = 含 ${pkg.assets.length} 张图片\n取消 = 不含图片（推荐，包更小）`)
+        : false;
+      downloadBytes(packCard(pkg, { includeAssets }), name + '.card.zip', 'application/zip');
+    } catch (err) {
+      showToast('导出失败：' + (err instanceof Error ? err.message : String(err)));
+    }
   };
 
   /**
@@ -95,11 +100,15 @@ export default function CardListScreen() {
    * 匯回本應用可以 100% 還原；給外部工具也能讀提示詞。
    */
   const onExportPng = async (cardId: string, name: string) => {
-    const pkg = await loadCardPackage(cardId);
-    if (!pkg) return;
-    setExportOpen(null);
-    downloadBytes(exportDshPng(pkg), name + '.png', 'image/png');
-    showToast('已导出 PNG 卡（可再导入本应用，也能给酒馆类工具读）');
+    try {
+      const pkg = await loadCardPackage(cardId);
+      if (!pkg) throw new Error('找不到这张卡片');
+      setExportOpen(null);
+      downloadBytes(await exportDshPng(pkg), name + '.png', 'image/png');
+      showToast('已导出 PNG 卡（可再导入本应用，也能给酒馆类工具读）');
+    } catch (err) {
+      showToast('导出失败：' + (err instanceof Error ? err.message : String(err)));
+    }
   };
 
   const onDelete = async (cardId: string) => {

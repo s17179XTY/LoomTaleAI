@@ -85,4 +85,9 @@ describe('上下文窗口与成对规则', () => {
     const msgs = [M('u1', 'user'), M('a1', 'assistant')];
     expect(coveredEndIndex(msgs, [{ toMessageId: 'gone' }])).toBe(-1);
   });
+
+  it('coveredEndIndex：摘要前面有未覆盖的缺口时不能把缺口当作已压缩', () => {
+    const messages = [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }, { id: 'm4' }];
+    expect(coveredEndIndex(messages, [{ fromMessageId: 'm3', toMessageId: 'm4' }])).toBe(-1);
+  });
 });

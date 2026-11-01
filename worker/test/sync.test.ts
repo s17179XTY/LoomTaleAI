@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { makeTestEnv } from './helpers/env';
 import { MIGRATION_SQL } from './helpers/migration';
 import { handlePull, handlePush, MAX_PUSH_BATCH, MAX_ROW_BYTES } from '../src/sync';
+import { handleGetBlob, handlePutBlob } from '../src/blob';
 import type { D1Database, D1PreparedStatement, Env } from '../src/types';
 
 const USER = 'u_1';
@@ -84,6 +85,17 @@ describe('sync push/pull', () => {
     expect(res.body.conflicts).toEqual([{ kind: 'chat', id: 'chat_1', serverRev: 2, serverCiphertext: 'CT-2' }]);
   });
 
+  it('大于 64 KiB 的冲突也返回被覆盖的完整密文，供设备保留副本', async () => {
+    const large = makeTestEnv(MIGRATION_SQL);
+    await seedUser(large, USER, 'large-user', 300000);
+    const ciphertext = 'x'.repeat(70000);
+    await handlePush(large, USER, { records: [rec({ size: ciphertext.length, ciphertext })] });
+    const result = await handlePush(large, USER, { records: [rec({ baseRev: 0, size: 10, ciphertext: 'NEW' })] });
+    const retained = (result.body.conflicts as Array<{ serverCiphertext?: string }>)[0].serverCiphertext;
+    expect(retained?.length).toBe(ciphertext.length);
+    expect(retained?.slice(0, 8)).toBe('xxxxxxxx');
+  });
+
   it('墓碑：刪除會移除記錄並追加 deleted=1 的變更', async () => {
     await handlePush(env, USER, { records: [rec()] });
     await handlePush(env, USER, { records: [{ kind: 'chat', id: 'chat_1', rev: 0, baseRev: 0, updatedAt: 2000, deleted: true }] });
@@ -163,6 +175,12 @@ describe('sync push/pull', () => {
     expect(res.body.code).toBe('row_too_large');
   });
 
+  it('实际密文超限但声明较小时也拒绝', async () => {
+    const res = await handlePush(env, USER, { records: [rec({ size: 1, ciphertext: 'x'.repeat(MAX_ROW_BYTES + 1) })] });
+    expect(res.status).toBe(413);
+    expect(res.body.code).toBe('row_too_large');
+  });
+
   it('超過每批 20 筆被拒（400）', async () => {
     const many = Array.from({ length: MAX_PUSH_BATCH + 1 }, (_, i) => rec({ id: `chat_${i}` }));
     const res = await handlePush(env, USER, { records: many });
@@ -177,31 +195,89 @@ describe('sync push/pull', () => {
     expect((res.body.quota as { limit: number }).limit).toBe(1000);
   });
 
+  it('记录缩小和删除后退还对应云端额度', async () => {
+    await handlePush(env, USER, { records: [rec({ size: 100 })] });
+    await handlePush(env, USER, { records: [rec({ size: 40, baseRev: 1 })] });
+    let user = await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>();
+    expect(user?.used_bytes).toBe(40);
+    await handlePush(env, USER, { records: [{ kind: 'chat', id: 'chat_1', deleted: true }] });
+    user = await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>();
+    expect(user?.used_bytes).toBe(0);
+  });
+
+  it('两设备同时删除同一记录时，只退还一次额度', async () => {
+    await handlePush(env, USER, { records: [rec({ id: 'a', size: 100 }), rec({ id: 'b', size: 100 })] });
+    const runBatch = env.DB.batch.bind(env.DB);
+    let arrived = 0;
+    let unblock!: () => void;
+    const bothReady = new Promise<void>((resolve) => { unblock = resolve; });
+    let previous: Promise<unknown> = Promise.resolve();
+    env.DB.batch = async (statements) => {
+      arrived += 1;
+      if (arrived === 2) unblock();
+      await bothReady;
+      const next = previous.then(() => runBatch(statements));
+      previous = next.catch(() => undefined);
+      return next;
+    };
+    const deletion = { records: [{ kind: 'chat', id: 'a', deleted: true }] };
+    await Promise.all([handlePush(env, USER, deletion), handlePush(env, USER, deletion)]);
+    const user = await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>();
+    expect(user?.used_bytes).toBe(100);
+    expect(await env.DB.prepare("SELECT id FROM records WHERE id = 'b'").first()).toBeTruthy();
+  });
+
+  it('两个记录共用同一 blob，删除一个不能让另一个素材消失', async () => {
+    await handlePutBlob(env, USER, 'shared', new Uint8Array([1, 2, 3]).buffer);
+    await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a1', blobRef: 'shared', size: 5 }),
+      rec({ kind: 'assetMeta', id: 'a2', blobRef: 'shared', size: 5 })] });
+    await handlePush(env, USER, { records: [{ kind: 'assetMeta', id: 'a1', deleted: true }] });
+    expect((await handleGetBlob(env, USER, 'shared')).status).toBe(200);
+    expect((await env.DB.prepare('SELECT blob_ref FROM records WHERE user_id = ? AND id = ?').bind(USER, 'a2').first<{ blob_ref: string }>())?.blob_ref).toBe('shared');
+  });
+
+  it('旧引用删除后另一设备新增引用时，云端素材仍可读取', async () => {
+    await handlePutBlob(env, USER, 'racing', new Uint8Array([1, 2, 3]).buffer);
+    await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a1', blobRef: 'racing', size: 5 })] });
+    env.BLOBS.delete = async () => { throw new Error('并发时不能删除 KV 素材'); };
+    await handlePush(env, USER, { records: [{ kind: 'assetMeta', id: 'a1', deleted: true }] });
+    await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a2', blobRef: 'racing', size: 5 })] });
+    expect((await handleGetBlob(env, USER, 'racing')).status).toBe(200);
+  });
+
+  it('替换记录因配额不足被拒时，旧记录引用的 blob 必须仍可读取', async () => {
+    await handlePutBlob(env, USER, 'old', new Uint8Array([1, 2, 3]).buffer);
+    await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a1', blobRef: 'old', size: 5 })] });
+    const rejected = await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a1', blobRef: 'new', size: 1001, baseRev: 1 })] });
+    expect(rejected.status).toBe(413);
+    expect((await handleGetBlob(env, USER, 'old')).status).toBe(200);
+  });
+
   it('blobRef 會記進 records', async () => {
     await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a1', blobRef: 'blob_x', size: 5 })] });
     const row = await env.DB.prepare('SELECT blob_ref FROM records WHERE id = ?').bind('a1').first<{ blob_ref: string }>();
     expect(row?.blob_ref).toBe('blob_x');
   });
 
-  it('刪掉帶 blobRef 的記錄時，blob 引用數歸零、KV 與配額一併回收', async () => {
+  it('删除记录时退还记录额度，零引用 blob 暂时保留', async () => {
     await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a1', blobRef: 'blob_x', size: 5 })] });
     await env.DB.prepare("INSERT INTO blobs (blob_id, user_id, size, created_at, ref_count) VALUES ('blob_x', ?, 1024, 1, 1)")
       .bind(USER)
       .run();
-    await env.DB.prepare('UPDATE users SET used_bytes = 1024 WHERE id = ?').bind(USER).run();
+    await env.DB.prepare('UPDATE users SET used_bytes = 1029 WHERE id = ?').bind(USER).run();
     await env.BLOBS.put(`${USER}/blob_x`, new Uint8Array([1, 2, 3]));
 
     await handlePush(env, USER, {
       records: [{ kind: 'assetMeta', id: 'a1', rev: 0, baseRev: 0, updatedAt: 2000, deleted: true }],
     });
 
-    expect(await env.DB.prepare("SELECT blob_id FROM blobs WHERE blob_id = 'blob_x'").first()).toBeNull();
+    expect((await env.DB.prepare("SELECT ref_count FROM blobs WHERE blob_id = 'blob_x'").first<{ ref_count: number }>())?.ref_count).toBe(0);
     const user = await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>();
-    expect(user?.used_bytes).toBe(0);
-    expect(await env.BLOBS.get(`${USER}/blob_x`, 'arrayBuffer')).toBeNull();
+    expect(user?.used_bytes).toBe(1024);
+    expect(await env.BLOBS.get(`${USER}/blob_x`, 'arrayBuffer')).not.toBeNull();
   });
 
-  it('改寫同一筆但 blobRef 換了：舊的回收、新的保留', async () => {
+  it('改写记录替换 blobRef 时旧素材先保留，新素材正常引用', async () => {
     await handlePush(env, USER, { records: [rec({ kind: 'assetMeta', id: 'a1', blobRef: 'blob_old', size: 5 })] });
     for (const id of ['blob_old', 'blob_new']) {
       await env.DB.prepare('INSERT INTO blobs (blob_id, user_id, size, created_at, ref_count) VALUES (?,?,?,?,1)')
@@ -214,7 +290,7 @@ describe('sync push/pull', () => {
       records: [rec({ kind: 'assetMeta', id: 'a1', baseRev: 1, rev: 2, blobRef: 'blob_new', size: 7 })],
     });
 
-    expect(await env.DB.prepare("SELECT blob_id FROM blobs WHERE blob_id = 'blob_old'").first()).toBeNull();
+    expect((await env.DB.prepare("SELECT ref_count FROM blobs WHERE blob_id = 'blob_old'").first<{ ref_count: number }>())?.ref_count).toBe(0);
     const kept = await env.DB.prepare("SELECT ref_count FROM blobs WHERE blob_id = 'blob_new'").first<{ ref_count: number }>();
     expect(kept?.ref_count).toBe(1);
   });

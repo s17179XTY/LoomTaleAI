@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { applyRegexRules, stripThink } from './regex';
+import { applyRegexRules, applyRegexRulesWithWarnings, stripThink } from './regex';
 
 describe('正则规则', () => {
   it('按 order 依次替换并支持分组', () => {
@@ -20,6 +20,31 @@ describe('正则规则', () => {
 
   it('禁用规则不生效', () => {
     expect(applyRegexRules('abc', [{ pattern: 'a', flags: 'g', replacement: 'X', enabled: false, order: 0, name: 'x', target: 'display' }])).toBe('abc');
+  });
+
+  it('会跳过不支持的前瞻和可能造成输出膨胀的替换，并提示使用者', () => {
+    const result = applyRegexRulesWithWarnings('aaaa', [
+      { pattern: 'a(?=a)', flags: 'g', replacement: 'X', enabled: true, order: 0, name: '前瞻', target: 'display' },
+      { pattern: 'a', flags: 'g', replacement: "$'", enabled: true, order: 1, name: '危险替换', target: 'display' },
+    ]);
+    expect(result.text).toBe('aaaa');
+    expect(result.skipped).toBe(2);
+  });
+
+  it('嵌套重复不会卡住，常规分组和 Unicode 转义仍可替换', () => {
+    const rules = [
+      { pattern: '^(a+)+$', flags: 'g', replacement: 'bad', enabled: true, order: 0, name: '嵌套', target: 'display' as const },
+      { pattern: '\\u3010(.+?)\\u3011', flags: 'g', replacement: '<b>$1</b>', enabled: true, order: 1, name: '分组', target: 'display' as const },
+    ];
+    const input = 'a'.repeat(5000) + '!【文字】';
+    expect(applyRegexRules(input, rules)).toBe('a'.repeat(5000) + '!<b>文字</b>');
+  });
+
+  it('卡片带有过多规则时限制处理数量并提示', () => {
+    const rules = Array.from({ length: 40 }, (_, order) => ({ pattern: 'z', flags: 'g', replacement: 'x', enabled: true, order, name: String(order), target: 'display' as const }));
+    const result = applyRegexRulesWithWarnings('abc', rules);
+    expect(result.text).toBe('abc');
+    expect(result.skipped).toBe(8);
   });
 
   it('只剥思维链注释，不剥记忆区块（窗口内原文要完整保留）', () => {

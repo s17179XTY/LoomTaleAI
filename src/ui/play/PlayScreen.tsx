@@ -409,10 +409,11 @@ export default function PlayScreen() {
                   />
                 </div>
                 <div className="mt-3 space-y-1 text-[11px] leading-relaxed text-slate-400">
+                  <div>Token 数量为估算，实际用量以模型为准。</div>
                   <div>被裁掉：历史 {info.droppedHistory} 条 · 世界书 {info.droppedWorldbook} 条</div>
                   <div>记忆库：{info.summaryCount} 条摘要</div>
                   <div>
-                    模式：{info.mode === 'recent' ? `只带最近 ${info.windowLimit} 条消息` : '全部带（按占用阈值主动压缩）'}
+                    模式：{info.mode === 'recent' ? `最近 ${info.windowLimit} 条（待整理的旧消息暂时保留）` : '全部带（按占用阈值主动压缩）'}
                     （可在设置里改）
                   </div>
                 </div>

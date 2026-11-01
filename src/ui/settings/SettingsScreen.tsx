@@ -227,7 +227,7 @@ export default function SettingsScreen() {
   const onExportBackup = async () => {
     const bytes = await exportAll();
     downloadBytes(bytes, 'dsh-backup-' + new Date().toISOString().slice(0, 10) + '.json', 'application/json');
-    showToast('备份已导出');
+    showToast('备份已导出（不包含 API 密钥）');
   };
 
   const onImportBackup = async (file: File) => {
@@ -853,7 +853,7 @@ export default function SettingsScreen() {
           <h2 className="mb-2 text-[13px] font-semibold text-slate-600">数据管理</h2>
           <div className="space-y-2 rounded-2xl border border-black/10 bg-white p-3">
             <div className="text-[12px] text-slate-500">
-              数据全部存在本机浏览器里。换设备或清理浏览器前，请先导出备份。
+              数据全部存在本机浏览器里。换设备或清理浏览器前，请先导出备份。备份文件未加密，包含对话和素材；为保护密钥，API Key 和额外请求头不会导出，换设备后需重新填写。
             </div>
             <button type="button" onClick={() => void onExportBackup()}
               className="dsh-btn w-full py-2.5 text-[13px]">

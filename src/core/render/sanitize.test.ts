@@ -28,4 +28,12 @@ describe('渲染内核 · 清洗', () => {
     expect(out).toContain('<summary>');
     expect(out).toContain('<plot>');
   });
+
+  it('图片只允许内联安全位图，远程和相对地址不能发出请求', () => {
+    const out = sanitizeHtml('<img src="https://evil.test/track"><img src="/track"><img src="//evil.test/a"><img src="data:image/svg+xml;base64,PHN2Zz4="><img src="data:image/png;base64,iVBORw0KGgo=">');
+    expect(out).not.toContain('evil.test');
+    expect(out).not.toContain('/track');
+    expect(out).not.toContain('image/svg');
+    expect(out).toContain('data:image/png;base64');
+  });
 });

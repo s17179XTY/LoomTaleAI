@@ -4,6 +4,7 @@ import { deleteCard, ensureSeedCard, listCards, loadCardPackage, saveCardPackage
 import { DEMO_CARD_ID } from './seed';
 import { parseCardJson, serializeCardJson, CARD_SPEC, emptyCardJson } from '../cards/spec';
 import { packCard, unpackCard } from '../cards/package';
+import { strToU8, Zip, ZipDeflate, ZipPassThrough, zipSync } from 'fflate';
 
 const mkPkg = () => {
   const json = emptyCardJson('测试卡');
@@ -52,8 +53,97 @@ describe('卡片包 zip', () => {
     expect(back.assets.find((a) => a.path === 'assets/cover.png')?.bytes.length).toBe(4);
   });
 
+  it('图片路径是 .png 但实际内容为 JPEG 时，导入按真实格式识别', () => {
+    const pkg = mkPkg();
+    pkg.assets[0] = { path: 'assets/cover.png', mime: 'image/jpeg', bytes: new Uint8Array([0xff, 0xd8, 0xff, 1]) };
+    const back = unpackCard(packCard(pkg));
+    expect(back.assets[0].mime).toBe('image/jpeg');
+  });
+
   it('缺少 card.json 时给出明确错误', () => {
     expect(() => unpackCard(new Uint8Array([1, 2, 3]))).toThrow();
+  });
+
+  it('拒绝解压后单文件过大的卡包', () => {
+    const pkg = mkPkg();
+    const zip = zipSync({ 'card.json': strToU8(JSON.stringify(pkg.json)), 'huge.txt': new Uint8Array(16 * 1024 * 1024 + 1) });
+    expect(() => unpackCard(zip)).toThrow(/过大|上限|超出/);
+  });
+
+  it('伪造较小的 ZIP 文件头也不能绕过解压大小限制', () => {
+    const zip = zipSync({ 'card.json': strToU8(JSON.stringify(mkPkg().json)), 'huge.txt': new Uint8Array(16 * 1024 * 1024 + 1) });
+    const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    for (let offset = 0; offset + 30 < zip.length; offset += 1) {
+      if (view.getUint32(offset, true) !== 0x04034b50) continue;
+      const length = view.getUint16(offset + 26, true);
+      if (new TextDecoder().decode(zip.subarray(offset + 30, offset + 30 + length)) === 'huge.txt') {
+        view.setUint32(offset + 22, 1, true);
+        break;
+      }
+    }
+    expect(() => unpackCard(zip)).toThrow(/过大|上限|超出|损坏/);
+  });
+
+  it('本地文件头和中央目录大小不一致时拒绝部分导入', () => {
+    const zip = zipSync({ 'card.json': strToU8(JSON.stringify(mkPkg().json)), 'ui/index.html': strToU8('真实互动页面') });
+    const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    for (let offset = 0; offset + 30 < zip.length; offset += 1) {
+      if (view.getUint32(offset, true) !== 0x04034b50) continue;
+      const length = view.getUint16(offset + 26, true);
+      if (new TextDecoder().decode(zip.subarray(offset + 30, offset + 30 + length)) === 'ui/index.html') {
+        view.setUint32(offset + 18, 0, true);
+        view.setUint32(offset + 22, 0, true);
+        break;
+      }
+    }
+    expect(() => unpackCard(zip)).toThrow(/损坏|不符/);
+  });
+
+  it('正常的流式 ZIP（使用数据描述符）仍能导入', () => {
+    const chunks: Uint8Array[] = [];
+    const zip = new Zip((err, data) => { if (err) throw err; if (data) chunks.push(data); });
+    const file = new ZipDeflate('card.json');
+    zip.add(file);
+    file.push(strToU8(JSON.stringify(mkPkg().json)), true);
+    zip.end();
+    const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+    expect(unpackCard(bytes).json.name).toBe('测试卡');
+  });
+
+  it('流式 ZIP 的原始数据包含描述符字节时不能误判为文件结尾', () => {
+    const chunks: Uint8Array[] = [];
+    const zip = new Zip((err, data) => { if (err) throw err; if (data) chunks.push(data); });
+    const metadata = new ZipPassThrough('card.json');
+    zip.add(metadata);
+    metadata.push(strToU8(JSON.stringify(mkPkg().json)), true);
+    const asset = new ZipPassThrough('assets/cover.png');
+    zip.add(asset);
+    const contents = new Uint8Array([65, 66, 80, 75, 7, 8, 67, 68]);
+    asset.push(contents, true);
+    zip.end();
+    const bytes = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+    expect(unpackCard(bytes).assets[0].bytes).toEqual(contents);
+  });
+
+  it('解压内容与目录校验值不符时拒绝导入', () => {
+    const zip = zipSync({ 'card.json': strToU8(JSON.stringify(mkPkg().json)), 'ui/index.html': strToU8('页面内容') }, { level: 0 });
+    const data = strToU8('页面内容');
+    let found = -1;
+    for (let i = 0; i <= zip.length - data.length; i += 1) {
+      if (data.every((b, n) => zip[i + n] === b)) { found = i; break; }
+    }
+    expect(found).toBeGreaterThanOrEqual(0);
+    zip[found] ^= 1;
+    expect(() => unpackCard(zip)).toThrow(/损坏|不符/);
+  });
+
+  it('拒绝包含路径穿越的卡包', () => {
+    const zip = zipSync({ 'card.json': strToU8(JSON.stringify(mkPkg().json)), '../outside.txt': strToU8('x') });
+    expect(() => unpackCard(zip)).toThrow(/路径/);
   });
 });
 
@@ -147,6 +237,19 @@ describe('卡片头像与封面引用', () => {
     const record = await db.cards.get(id);
     expect(record!.avatarAssetId).toBe(id + ':' + AVATAR);
     expect(record!.coverAssetId).toBe(id + ':' + COVER);
+  });
+
+  it('文件索引缺失但卡片记录仍引用图片时，读取卡包恢复封面和头像', async () => {
+    const id = await saveCardPackage(withImages());
+    await db.cardFiles.delete([id, COVER]);
+    await db.cardFiles.delete([id, AVATAR]);
+
+    const loaded = await loadCardPackage(id);
+    expect(loaded!.json.cover).toBe(COVER);
+    expect(loaded!.json.avatar).toBe(AVATAR);
+    expect(loaded!.assets.find((a) => a.path === COVER)?.bytes).toEqual(new Uint8Array([137, 80, 78, 71]));
+    expect(loaded!.assets.find((a) => a.path === AVATAR)?.bytes.byteLength).toBe(7);
+    expect(await db.cardFiles.get([id, COVER])).toBeUndefined();
   });
 
   it('内置演示卡：版本没变但内建档案被弄丢（旧版 blob 解不开）→ ensureSeedCard 自动补回来，不覆盖使用者改过的提示词', async () => {

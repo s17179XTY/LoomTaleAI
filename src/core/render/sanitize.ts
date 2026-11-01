@@ -27,6 +27,11 @@ function installHook(): void {
   if (hookInstalled) return;
   hookInstalled = true;
   DOMPurify.addHook('uponSanitizeAttribute', (_node, data) => {
+    if (data.attrName === 'src') {
+      // 模型内容不可信：远端、相对路径、SVG 和其他协议均不允许。
+      data.keepAttr = /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(data.attrValue.trim());
+      return;
+    }
     if (data.attrName !== 'style') return;
     const kept = (data.attrValue || '')
       .split(';')

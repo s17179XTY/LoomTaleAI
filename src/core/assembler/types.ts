@@ -13,6 +13,8 @@ export interface PromptEntry {
   tokens: number;
   source: EntrySource;
   mutable: boolean;
+  /** 历史条目对应的原始消息，供按完整交换裁剪使用。 */
+  sourceMessageId?: string;
 }
 
 export interface MacroContext {

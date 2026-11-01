@@ -1,4 +1,5 @@
 import { db } from './db';
+import type { ProviderRecord } from './types';
 
 export const BACKUP_VERSION = 1;
 
@@ -6,6 +7,8 @@ interface BackupFile {
   app: 'dsh-roleplay';
   version: number;
   exportedAt: number;
+  /** false 表示服务商凭据刻意排除，旧版备份没有此字段。 */
+  secretsIncluded?: boolean;
   tables: Record<string, unknown[]>;
   assets: { id: string; mime: string; size: number; data: string }[];
 }
@@ -37,7 +40,7 @@ export async function exportAll(): Promise<Uint8Array> {
     worldbooks: await db.worldbooks.toArray(),
     worldbookEntries: await db.worldbookEntries.toArray(),
     regexScripts: await db.regexScripts.toArray(),
-    providers: await db.providers.toArray(),
+    providers: (await db.providers.toArray()).map((p) => ({ ...p, apiKey: '', extraHeaders: {} })),
     modelPresets: await db.modelPresets.toArray(),
     configs: await db.configs.toArray(),
     cardUiState: await db.cardUiState.toArray(),
@@ -49,6 +52,7 @@ export async function exportAll(): Promise<Uint8Array> {
     app: 'dsh-roleplay',
     version: BACKUP_VERSION,
     exportedAt: Date.now(),
+    secretsIncluded: false,
     tables,
     assets: assetRows.map((a) => ({ id: a.id, mime: a.mime, size: a.size, data: abToBase64(a.bytes) })),
   };
@@ -73,6 +77,28 @@ export async function importAll(bytes: Uint8Array): Promise<void> {
       db.worldbookEntries, db.regexScripts, db.providers, db.modelPresets, db.configs,
       db.cardUiState, db.settings, db.assets, db.mods],
     async () => {
+      const localProviders = await db.providers.toArray();
+      const localsById = new Map(localProviders.map((p) => [p.id, p]));
+      const incomingProviders = (parsed.tables.providers ?? []) as ProviderRecord[];
+      if (localProviders.some((local) => {
+        const hasSecrets = Boolean(local.apiKey) || Object.keys(local.extraHeaders ?? {}).length > 0;
+        const incoming = incomingProviders.find((p) => p.id === local.id);
+        return hasSecrets && (!incoming || incoming.baseUrl !== local.baseUrl || incoming.protocol !== local.protocol);
+      })) {
+        throw new Error('本机有服务商密钥无法对应这份备份。为避免丢失，请先另行保存密钥并调整服务商后再导入。');
+      }
+      const providers = incomingProviders.map((row) => {
+        const local = localsById.get(row.id);
+        const sameEndpoint = local?.baseUrl === row.baseUrl && local?.protocol === row.protocol;
+        const legacyKey = parsed.secretsIncluded === false ? '' : row.apiKey;
+        const legacyHeaders = parsed.secretsIncluded === false ? {} : row.extraHeaders;
+        return {
+          ...row,
+          apiKey: sameEndpoint && local.apiKey ? local.apiKey : (legacyKey ?? ''),
+          extraHeaders: sameEndpoint && Object.keys(local.extraHeaders ?? {}).length > 0
+            ? local.extraHeaders : (legacyHeaders ?? {}),
+        };
+      });
       await Promise.all([
         db.cards.clear(), db.cardFiles.clear(), db.chats.clear(), db.messages.clear(),
         db.memories.clear(), db.worldbooks.clear(), db.worldbookEntries.clear(),
@@ -89,7 +115,7 @@ export async function importAll(bytes: Uint8Array): Promise<void> {
       await db.worldbooks.bulkPut((t.worldbooks ?? []) as never[]);
       await db.worldbookEntries.bulkPut((t.worldbookEntries ?? []) as never[]);
       await db.regexScripts.bulkPut((t.regexScripts ?? []) as never[]);
-      await db.providers.bulkPut((t.providers ?? []) as never[]);
+      await db.providers.bulkPut(providers);
       await db.modelPresets.bulkPut((t.modelPresets ?? []) as never[]);
       await db.configs.bulkPut((t.configs ?? []) as never[]);
       await db.cardUiState.bulkPut((t.cardUiState ?? []) as never[]);

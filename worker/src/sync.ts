@@ -12,7 +12,7 @@ export const MAX_PULL_LIMIT = 200;
  */
 export const MAX_PUSH_BATCH = 20;
 export const MAX_ROW_BYTES = 262144;
-export const CONFLICT_INLINE_BYTES = 65536;
+export const CONFLICT_INLINE_BYTES = MAX_ROW_BYTES;
 /**
  * Cloudflare D1 對單一 prepared statement 的綁定參數有 100 的硬上限，超過就整條查詢失敗，
  * 被 worker 最外層 catch 變成 500。這個上限是「綁定參數」不是「? 個數」，所以要把
@@ -123,7 +123,10 @@ export async function handlePush(
       return fail(400, 'bad_record', '記錄缺少 kind 或 id');
     }
     if (record.deleted) continue;
-    const recordSize = record.size ?? (record.ciphertext ?? '').length;
+    if (record.size !== undefined && (!Number.isSafeInteger(record.size) || record.size < 0)) {
+      return fail(400, 'bad_record', '记录大小无效');
+    }
+    const recordSize = Math.max(record.size ?? 0, (record.ciphertext ?? '').length);
     if (recordSize > MAX_ROW_BYTES) return fail(413, 'row_too_large', '單筆記錄超過 256 KiB，請走 blob');
     if (typeof record.ciphertext !== 'string' || record.ciphertext.length === 0) {
       return fail(400, 'bad_record', '記錄缺少 ciphertext');
@@ -143,18 +146,21 @@ export async function handlePush(
       const before = await env.DB.prepare('SELECT blob_ref FROM records WHERE user_id = ? AND kind = ? AND id = ?')
         .bind(userId, record.kind, record.id)
         .first<{ blob_ref: string | null }>();
-      await env.DB.prepare('DELETE FROM records WHERE user_id = ? AND kind = ? AND id = ?')
-        .bind(userId, record.kind, record.id)
-        .run();
-      // 記錄沒了，它引用的 blob 也該被釋放（引用數歸零就刪 KV、退配額）
+      await env.DB.batch([
+        // 与删除同一事务内读取实际记录大小；两个设备重复删除不会重复退款。
+        env.DB.prepare('UPDATE users SET used_bytes = MAX(0, used_bytes - COALESCE((SELECT size FROM records WHERE user_id = ? AND kind = ? AND id = ?), 0)) WHERE id = ?')
+          .bind(userId, record.kind, record.id, userId),
+        env.DB.prepare('DELETE FROM records WHERE user_id = ? AND kind = ? AND id = ?')
+          .bind(userId, record.kind, record.id),
+        env.DB.prepare('INSERT INTO changes (user_id, kind, id, deleted, at) VALUES (?,?,?,1,?)')
+          .bind(userId, record.kind, record.id, now),
+      ]);
+      // 更新引用数；零引用素材暂时保留，避免并发新引用时误删。
       await releaseBlobsForRecord(env, userId, before?.blob_ref ?? null, 0);
-      await env.DB.prepare('INSERT INTO changes (user_id, kind, id, deleted, at) VALUES (?,?,?,1,?)')
-        .bind(userId, record.kind, record.id, now)
-        .run();
       continue;
     }
 
-    const size = record.size ?? (record.ciphertext ?? '').length;
+    const size = Math.max(record.size ?? 0, (record.ciphertext ?? '').length);
     if (size > MAX_ROW_BYTES) return fail(413, 'row_too_large', '單筆記錄超過 256 KiB，請走 blob');
     if (typeof record.ciphertext !== 'string' || record.ciphertext.length === 0) {
       return fail(400, 'bad_record', '記錄缺少 ciphertext');
@@ -164,11 +170,7 @@ export async function handlePush(
       .bind(userId, record.kind, record.id)
       .first<{ rev: number; size: number; ciphertext: string; blob_ref: string | null }>();
 
-    // blobRef 換了就把舊 blob 的引用數減一（舊檔案沒人引用時會被回收、配額退回）
     const nextBlob = record.blobRef ?? null;
-    if (existing?.blob_ref && existing.blob_ref !== nextBlob) {
-      await releaseBlobsForRecord(env, userId, existing.blob_ref, 0);
-    }
 
     const serverRev = existing?.rev ?? 0;
     const clientBase = record.baseRev ?? 0;
@@ -177,12 +179,11 @@ export async function handlePush(
     if (existing && clientBase !== serverRev) {
       // LWW：以到達順序為準，但把被覆蓋的版本回傳給客戶端留副本
       nextRev = Math.max(serverRev, clientBase) + 1;
-      const inline = existing.size <= CONFLICT_INLINE_BYTES;
       conflicts.push({
         kind: record.kind,
         id: record.id,
         serverRev,
-        ...(inline ? { serverCiphertext: existing.ciphertext } : {}),
+        serverCiphertext: existing.ciphertext,
       });
     }
 
@@ -197,16 +198,30 @@ export async function handlePush(
       }
     }
 
-    await env.DB.prepare(
-      'INSERT INTO records (user_id, kind, id, rev, updated_at, size, ciphertext, blob_ref) VALUES (?,?,?,?,?,?,?,?) ' +
-        'ON CONFLICT(user_id, kind, id) DO UPDATE SET rev = excluded.rev, updated_at = excluded.updated_at, size = excluded.size, ciphertext = excluded.ciphertext, blob_ref = excluded.blob_ref',
-    )
-      .bind(userId, record.kind, record.id, nextRev, record.updatedAt ?? now, size, record.ciphertext, record.blobRef ?? null)
-      .run();
+    try {
+      const statements = [
+        env.DB.prepare(
+          'INSERT INTO records (user_id, kind, id, rev, updated_at, size, ciphertext, blob_ref) VALUES (?,?,?,?,?,?,?,?) ' +
+          'ON CONFLICT(user_id, kind, id) DO UPDATE SET rev = excluded.rev, updated_at = excluded.updated_at, size = excluded.size, ciphertext = excluded.ciphertext, blob_ref = excluded.blob_ref',
+        ).bind(userId, record.kind, record.id, nextRev, record.updatedAt ?? now, size, record.ciphertext, nextBlob),
+        env.DB.prepare('INSERT INTO changes (user_id, kind, id, deleted, at) VALUES (?,?,?,0,?)')
+          .bind(userId, record.kind, record.id, now),
+      ];
+      if (delta < 0) statements.push(env.DB.prepare('UPDATE users SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ?').bind(-delta, userId));
+      await env.DB.batch(statements);
+    } catch (err) {
+      if (delta > 0) await env.DB.prepare('UPDATE users SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ?').bind(delta, userId).run();
+      throw err;
+    }
 
-    await env.DB.prepare('INSERT INTO changes (user_id, kind, id, deleted, at) VALUES (?,?,?,0,?)')
-      .bind(userId, record.kind, record.id, now)
-      .run();
+    if (nextBlob) {
+      await env.DB.prepare('UPDATE blobs SET ref_count = (SELECT COUNT(*) FROM records WHERE user_id = ? AND blob_ref = ?) WHERE user_id = ? AND blob_id = ?')
+        .bind(userId, nextBlob, userId, nextBlob).run();
+    }
+    // 必须在新记录成功落库后才释放旧引用，配额不足时原素材仍可用。
+    if (existing?.blob_ref && existing.blob_ref !== nextBlob) {
+      await releaseBlobsForRecord(env, userId, existing.blob_ref, 0);
+    }
 
     accepted.push({ kind: record.kind, id: record.id, rev: nextRev });
   }

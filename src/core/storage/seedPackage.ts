@@ -2,6 +2,7 @@ import uiHtml from '../../assets/cards/fengyue-demo/ui.html?raw';
 import { seedDemoCard } from './seed';
 import { emptyCardJson, DEFAULT_MEMORY, type DshCardJson } from '../cards/spec';
 import type { CardPackage } from '../cards/package';
+import { BUILTIN_COVER_SVG } from '../cards/builtinCover';
 
 export const CARD_PAGE_ENTRY = 'ui/index.html';
 
@@ -34,9 +35,7 @@ export function seedPackage(): CardPackage {
   const assets: CardPackage['assets'] = [{
     path: 'assets/cover.svg',
     mime: 'image/svg+xml',
-    bytes: new TextEncoder().encode(
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7bb8ff"/><stop offset="1" stop-color="#0072e3"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="32" y="42" font-size="26" text-anchor="middle" fill="#fff" font-family="sans-serif">XP</text></svg>',
-    ),
+    bytes: new TextEncoder().encode(BUILTIN_COVER_SVG),
   }];
 
   return { json, texts, assets };

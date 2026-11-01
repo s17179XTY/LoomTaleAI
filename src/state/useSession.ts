@@ -11,7 +11,7 @@ import {
 } from '../core/storage/types';
 import { assemble } from '../core/assembler/assemble';
 import { estimateTokens } from '../core/assembler/budget';
-import { buildExchanges, computeWindow, coveredEndIndex, type Exchange } from '../core/assembler/window';
+import { buildExchanges, computeWindow, coveredMessageIds, type Exchange } from '../core/assembler/window';
 import { planSummaryGroups } from '../core/assembler/summaryPlan';
 import { skeletonSummary, summarizePairs, type SummaryPart } from '../core/assembler/summarize';
 import { createMockAdapter, mockReplyFor } from '../core/providers/mock';
@@ -24,7 +24,7 @@ import {
 } from '../core/providers/thinking';
 import { displayRules, loadRulesForChat, promptRules } from '../core/storage/regexRepo';
 import { applyRegexRules, stripThink, type RegexRule } from '../core/cards/regex';
-import { addSummary, deleteSummary, listSummaries, toSummaryItems, trimSummaries } from '../core/storage/memoryStore';
+import { addSummary, deleteSummary, listSummaries, listSummaryCoverage, summariesForPath, toSummaryItems, trimSummaries } from '../core/storage/memoryStore';
 import { listEnabledMods } from '../core/storage/modRepo';
 import { migrateMemorySchema } from '../core/storage/migrate';
 import { adapterFor } from '../core/providers/registry';
@@ -32,6 +32,8 @@ import type { CardPackage } from '../core/cards/package';
 import type { AssembledRequest, EntrySource, ModItem, SummaryItem } from '../core/assembler/types';
 
 const MOCK_CFG = { id: 'mock', baseUrl: '', apiKey: '', extraHeaders: {} };
+// 留出信封与 AES-GCM/base64 开销，避免单条摘要超过云端 256 KiB 密文上限。
+const SUMMARY_MAX_SYNC_BYTES = 160 * 1024;
 
 let adapter: ProviderAdapter | null = null;
 export function setAdapter(a: ProviderAdapter | null): void {
@@ -277,6 +279,8 @@ interface AssemblyResult {
   budget: number;
   summaries: SummaryItem[];
   mods: ModItem[];
+  summaryWindowIds: string[];
+  uncoveredDropped: number;
   window: {
     windowIds: string[];
     outsideIds: string[];
@@ -314,10 +318,10 @@ export const useSession = create<SessionState>((set, get) => {
     if (!settings.summaryEnabled || path.length === 0) return 0;
     if (signal.aborted) return 0;
 
-    const existing = await listSummaries(chatId);
+    const existing = summariesForPath(await listSummaryCoverage(chatId), path);
     const plan = planSummaryGroups({
       path: path.map((m) => ({ id: m.id, role: m.role, raw: m.raw })),
-      windowIds: pre.window.windowIds,
+      windowIds: pre.summaryWindowIds,
       summaries: existing,
       totalTokens: pre.assembled.totalTokens,
       budget: pre.budget,
@@ -337,8 +341,11 @@ export const useSession = create<SessionState>((set, get) => {
     // 攒够 N 对合成一条时，允许的字数也按 N 放大：200 字装不下多条对话，会把信息压丢
     const maxChars = SUMMARY_MAX_CHARS * Math.max(1, ...groups.map((g) => g.length));
     const failKey = `${chatId}|${picked[0].ids[0]}`;
-    const previousTail = existing.length > 0
-      ? (existing[existing.length - 1].assistantText ?? existing[existing.length - 1].text).slice(-200)
+    const firstPickedIndex = idxOf.get(picked[0].ids[0]) ?? 0;
+    const usable = existing.filter((row) => row.origin !== 'deleted'
+      && row.toMessageId !== undefined && (idxOf.get(row.toMessageId) ?? Infinity) < firstPickedIndex);
+    const previousTail = usable.length > 0
+      ? (usable[usable.length - 1].assistantText ?? usable[usable.length - 1].text).slice(-200)
       : undefined;
 
     let modelParts: SummaryPart[] = [];
@@ -379,36 +386,32 @@ export const useSession = create<SessionState>((set, get) => {
       const endNo = idxOf.get(rows[rows.length - 1].id)! + 1;
       const skeleton = skeletonSummary(payloads[i], startNo, endNo);
 
-      const choices: Array<{ text: string; userText: string; assistantText: string; origin: MemoryOrigin }> = [];
-      if (modelPart) {
-        choices.push({
+      const verbatim = { text: verbatimText, userText: rawUser, assistantText: rawAssistant, origin: 'verbatim' as MemoryOrigin };
+      let best = verbatim;
+      if (modelPart && !modelPart.incomplete) {
+        const modelChoice = {
           text: modelPart.userText
             ? `[用户] ${modelPart.userText}\n[叙事] ${modelPart.assistantText}`
             : `[叙事] ${modelPart.assistantText}`,
           userText: modelPart.userText,
           assistantText: modelPart.assistantText,
-          origin: 'model',
-        });
-      }
-      choices.push({
-        text: `[叙事] ${skeleton.assistantText}`,
-        userText: skeleton.userText,
-        assistantText: skeleton.assistantText,
-        origin: 'local-skeleton',
-      });
-      choices.push({ text: verbatimText, userText: rawUser, assistantText: rawAssistant, origin: 'verbatim' });
-
-      // 取最短的那一个；原始内容本身也在候选里 → 永远不会「压完比原来更大」
-      let best = choices[0];
-      let bestTokens = estimateTokens(best.text);
-      for (const choice of choices.slice(1)) {
-        const tokens = estimateTokens(choice.text);
-        if (tokens < bestTokens) {
-          best = choice;
-          bestTokens = tokens;
-        }
+          origin: 'model' as MemoryOrigin,
+        };
+        // 模型成功时不再让更短但信息更少的骨架挤掉摘要。
+        if (estimateTokens(modelChoice.text) < estimateTokens(verbatim.text)) best = modelChoice;
+      } else if (modelFailed || !streamer) {
+        const fallback = { text: `[叙事] ${skeleton.assistantText}`, userText: skeleton.userText,
+          assistantText: skeleton.assistantText, origin: 'local-skeleton' as MemoryOrigin };
+        if (estimateTokens(fallback.text) < estimateTokens(verbatim.text)) best = fallback;
       }
 
+      const messageIds = rows.map((row) => row.id);
+      const payloadSize = new TextEncoder().encode(JSON.stringify({
+        chatId, fromMessageId: rows[0].id, toMessageId: rows[rows.length - 1].id,
+        text: best.text, userText: best.userText, assistantText: best.assistantText, messageIds,
+      })).byteLength;
+      // 原文仍在消息表；宁可暂不压缩，也不能写出无法同步或被截断的摘要。
+      if (payloadSize > SUMMARY_MAX_SYNC_BYTES) break;
       await addSummary({
         chatId,
         text: best.text,
@@ -419,11 +422,12 @@ export const useSession = create<SessionState>((set, get) => {
         fromMessageId: rows[0].id,
         toMessageId: rows[rows.length - 1].id,
         messageCount: rows.length,
+        messageIds,
         origin: best.origin,
-        maxChars: SUMMARY_MAX_CHARS * groups[i].length,
+        maxChars: Math.max(SUMMARY_MAX_CHARS * groups[i].length, best.text.length, best.userText.length, best.assistantText.length),
       });
     }
-    await trimSummaries(chatId);
+    await trimSummaries(chatId, path);
     const list = await listSummaries(chatId);
     set({ memories: list, memoryCount: list.length });
     return picked.length;
@@ -439,18 +443,21 @@ export const useSession = create<SessionState>((set, get) => {
     configRow: ConfigRecord | undefined,
     settings: ContextSettings,
   ): Promise<AssemblyResult> => {
-    const summaryRows = await listSummaries(chatId);
+    const summaryRows = settings.summaryEnabled ? summariesForPath(await listSummaryCoverage(chatId), path) : [];
     const summaries = toSummaryItems(summaryRows);
-    // 已经压成摘要的消息不再进提示词：窗口从「最后一条被覆盖的消息」之后算起
-    const coveredEnd = coveredEndIndex(path, summaryRows);
-    const uncovered = path.slice(coveredEnd + 1);
+    // 只移除被摘要或用户主动删除标记覆盖的区间；旧数据缺口保留原文。
+    const covered = coveredMessageIds(path, summaryRows);
+    const uncovered = path.filter((m) => !covered.has(m.id));
     const uncoveredWindow = uncovered.map((m) => ({ id: m.id, role: m.role }));
 
     let historyMsgs = uncovered;
+    let summaryWindowIds = uncovered.map((m) => m.id);
     if (settings.mode === 'recent') {
       const windowed = computeWindow({ messages: uncoveredWindow, mode: 'recent', limit: settings.limit });
+      summaryWindowIds = windowed.windowIds;
       const inWindow = new Set(windowed.windowIds);
-      historyMsgs = uncovered.filter((m) => inWindow.has(m.id));
+      // 摘要尚未完成的旧消息暂时保留，不能因为尚未攒够批次而从提示词消失。
+      if (!settings.summaryEnabled) historyMsgs = uncovered.filter((m) => inWindow.has(m.id));
     }
 
     const active = await getActive();
@@ -495,7 +502,8 @@ export const useSession = create<SessionState>((set, get) => {
     let assembled = assembleWith(historyMsgs);
     for (let pass = 0; pass < 3; pass += 1) {
       const droppedIds = new Set(
-        assembled.dropped.filter((d) => d.source === 'history').map((d) => d.id),
+        assembled.dropped.filter((d) => d.source === 'history').map((d) => d.sourceMessageId)
+          .filter((id): id is string => Boolean(id)),
       );
       if (droppedIds.size === 0) break;
       const kept = trimHistoryToExchanges(historyMsgs, droppedIds);
@@ -507,6 +515,8 @@ export const useSession = create<SessionState>((set, get) => {
     const windowSet = new Set(historyMsgs.map((m) => m.id));
     const windowIds = path.filter((m) => windowSet.has(m.id)).map((m) => m.id);
     const outsideIds = path.filter((m) => !windowSet.has(m.id)).map((m) => m.id);
+    if (settings.mode === 'all') summaryWindowIds = windowIds;
+    else summaryWindowIds = summaryWindowIds.filter((id) => windowSet.has(id));
     // 顯示/壓縮閾值一律以「模型能吃的上下文大小」為分母，不做任何減法
     const budget = limits.contextLength;
     return {
@@ -514,6 +524,8 @@ export const useSession = create<SessionState>((set, get) => {
       budget,
       summaries,
       mods,
+      summaryWindowIds,
+      uncoveredDropped: uncovered.filter((m) => !windowSet.has(m.id)).length,
       window: {
         windowIds,
         outsideIds,
@@ -549,6 +561,7 @@ export const useSession = create<SessionState>((set, get) => {
      * 下一次发送就变成两条使用者讯息连着 —— 正好破掉「只能一对」的规则。
      */
     revertOnEmptyStop?: { id: string; parentId: string | null; text: string };
+    restoreLeafOnEmpty?: string | null;
   }): Promise<void> => {
     const { chatId, parentId, userText, historyPath, card, setup, configRow, controller } = input;
     const settings = await readContextSettings();
@@ -595,8 +608,7 @@ export const useSession = create<SessionState>((set, get) => {
     try {
       // 準備階段就被按了停止（組提示詞那些 await 很花時間）：直接收工，不必再打模型
       if (controller.signal.aborted) {
-        set({ messages: await pathToLeaf(chatId, parentId), draft: '', streaming: false, error: null });
-        return;
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
       }
       for await (const ev of streamer.streamChat(cfg, {
         model: modelName,
@@ -647,13 +659,14 @@ export const useSession = create<SessionState>((set, get) => {
         });
       } else {
         await persistPartial(true);
+        const restoreLeaf = input.restoreLeafOnEmpty ?? parentId;
         await db.chats.update(chatId, {
-          currentLeafId: parentId,
+          currentLeafId: restoreLeaf,
           updatedAt: Date.now(),
           vars: withPartialReply(baseVars, null),
         });
         set({
-          messages: await pathToLeaf(chatId, parentId),
+          messages: await pathToLeaf(chatId, restoreLeaf),
           draft: '',
           streaming: false,
           error: null,
@@ -700,6 +713,7 @@ export const useSession = create<SessionState>((set, get) => {
     before: MessageRecord[];
     controller: AbortController;
     revertOnEmptyStop?: { id: string; parentId: string | null; text: string };
+    restoreLeafOnEmpty?: string | null;
   }): Promise<void> => {
     const { chatId, card, parentId, userText, before, controller } = input;
     const settings = await readContextSettings();
@@ -714,8 +728,34 @@ export const useSession = create<SessionState>((set, get) => {
         }
       : MOCK_CFG;
 
+    const stopBeforeReply = async (error: string | null) => {
+      if (currentAbort === controller) currentAbort = null;
+      const revert = input.revertOnEmptyStop;
+      if (revert) {
+        await db.messages.delete(revert.id);
+        await db.chats.update(chatId, { currentLeafId: revert.parentId, updatedAt: Date.now() });
+        set({ messages: await pathToLeaf(chatId, revert.parentId), draft: '', streaming: false,
+          error, restoreInput: revert.text });
+      } else {
+        const restoreLeaf = input.restoreLeafOnEmpty ?? parentId;
+        if (input.restoreLeafOnEmpty !== undefined) {
+          await db.chats.update(chatId, { currentLeafId: restoreLeaf, updatedAt: Date.now() });
+        }
+        set({ messages: await pathToLeaf(chatId, restoreLeaf), draft: '', streaming: false, error });
+      }
+    };
+
+    if (controller.signal.aborted) {
+      await stopBeforeReply(null);
+      return;
+    }
+
     // 先量一次现在的占用：决定要不要按阈值主动压（① 掉出窗口 ② 达到 triggerPercent，两者取先到者）
     const pre = await buildAssembly(chatId, card, before, userText, chat?.promptSnapshot ?? '', configRow, settings);
+    if (pre.assembled.totalTokens > pre.budget) {
+      await stopBeforeReply('固定提示词或输入已超出模型上下文，请增大上下文或缩短内容。');
+      return;
+    }
     await ensureSummaries({
       chatId,
       path: before,
@@ -727,7 +767,12 @@ export const useSession = create<SessionState>((set, get) => {
       pre,
     });
     if (controller.signal.aborted) {
-      set({ messages: await pathToLeaf(chatId, parentId), draft: '', streaming: false, error: null });
+      await stopBeforeReply(null);
+      return;
+    }
+    const final = await buildAssembly(chatId, card, before, userText, chat?.promptSnapshot ?? '', configRow, settings);
+    if (final.assembled.totalTokens > final.budget || (settings.summaryEnabled && final.uncoveredDropped > 0)) {
+      await stopBeforeReply('上下文空间不足以保留尚未整理的对话，请增大上下文或调整摘要批次。');
       return;
     }
 
@@ -741,6 +786,7 @@ export const useSession = create<SessionState>((set, get) => {
       configRow,
       controller,
       revertOnEmptyStop: input.revertOnEmptyStop,
+      restoreLeafOnEmpty: input.restoreLeafOnEmpty,
     });
   };
 
@@ -993,7 +1039,7 @@ export const useSession = create<SessionState>((set, get) => {
         rows,
         totalTokens: built.assembled.totalTokens,
         budget: built.budget,
-        droppedHistory: built.assembled.dropped.filter((d) => d.source === 'history').length,
+        droppedHistory: built.uncoveredDropped,
         droppedWorldbook: built.assembled.dropped.filter((d) => d.source === 'worldbook').length,
         windowCount: built.window.windowIds.length,
         windowLimit: built.window.limit,
@@ -1022,38 +1068,51 @@ export const useSession = create<SessionState>((set, get) => {
       const { chatId, card } = get();
       const clean = text.trim();
       // 压缩期间禁止发送：它要读当前上下文，中途发消息会让摘要对不上
-      if (!chatId || !clean || get().streaming || get().summarizing || !card) return;
+      if (!chatId || !clean || get().streaming || get().summarizing || currentAbort || !card) return;
       // 同步建立取消把手（見 streamReply 的說明）：這之後到真正串流之間還有一串 await
       const controller = new AbortController();
       currentAbort = controller;
-
-      const chat = await db.chats.get(chatId);
-      const parentId = chat?.currentLeafId ?? null;
-      // 严格一对：上一句还是使用者讯息（例如 AI 回复被删掉）时不再插入第二条
-      if (parentId) {
-        const tail = await db.messages.get(parentId);
-        if (tail?.role === 'user') {
-          set({ error: '上一轮还没有回复。请先按「重新生成」，或删掉那条消息再发。' });
+      set({ streaming: true, error: null });
+      let inserted = false;
+      try {
+        const chat = await db.chats.get(chatId);
+        if (!chat) throw new Error('找不到当前对话');
+        const parentId = chat.currentLeafId ?? null;
+        // 严格一对：上一句还是使用者讯息时不再插入第二条。
+        if (parentId) {
+          const tail = await db.messages.get(parentId);
+          if (tail?.role === 'user') {
+            set({ streaming: false, restoreInput: clean, error: '上一轮还没有回复。请先按「重新生成」，或删掉那条消息再发。' });
+            return;
+          }
+        }
+        if (controller.signal.aborted) {
+          set({ streaming: false, error: null, restoreInput: clean });
           return;
         }
+        const userMsg: MessageRecord = {
+          id: newId('m_'), chatId, parentId, role: 'user', raw: clean,
+          status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: Date.now(),
+        };
+        await db.transaction('rw', db.messages, db.chats, async () => {
+          await db.messages.add(userMsg);
+          await db.chats.update(chatId, { currentLeafId: userMsg.id, updatedAt: Date.now() });
+        });
+        inserted = true;
+        const historyPath = await pathToLeaf(chatId, userMsg.id);
+        const before = historyPath.slice(0, -1);
+        set({ messages: historyPath, draft: '', streaming: true, error: null });
+
+        await runTurn({
+          chatId, card, parentId: userMsg.id, userText: clean, before, controller,
+          revertOnEmptyStop: { id: userMsg.id, parentId, text: clean },
+        });
+      } catch (err) {
+        set({ streaming: false, error: err instanceof Error ? err.message : String(err),
+          ...(inserted ? {} : { restoreInput: clean }) });
+      } finally {
+        if (currentAbort === controller) currentAbort = null;
       }
-
-      const userMsg: MessageRecord = {
-        id: newId('m_'), chatId, parentId, role: 'user', raw: clean,
-        status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: Date.now(),
-      };
-      await db.messages.add(userMsg);
-      await db.chats.update(chatId, { currentLeafId: userMsg.id, updatedAt: Date.now() });
-
-      const historyPath = await pathToLeaf(chatId, userMsg.id);
-      const before = historyPath.slice(0, -1);
-      // 畫面上要立刻看到剛送出的使用者訊息；提示詞的歷史則不含這一則（它在 userInput 裡）
-      set({ messages: historyPath, draft: '', streaming: true, error: null });
-
-      await runTurn({
-        chatId, card, parentId: userMsg.id, userText: clean, before, controller,
-        revertOnEmptyStop: { id: userMsg.id, parentId, text: clean },
-      });
     },
 
     stop: () => {
@@ -1177,47 +1236,67 @@ export const useSession = create<SessionState>((set, get) => {
      * 以前只移动指针、不生成，使用者还得自己复制一次再送 —— 那不算重开。
      */
     branchTo: async (messageId: string) => {
-      const { chatId, card } = get();
-      if (!chatId || !card || get().streaming || get().summarizing) return;
-      await db.chats.update(chatId, { currentLeafId: messageId, updatedAt: Date.now() });
-      const path = await pathToLeaf(chatId, messageId);
-      set({ messages: path, error: null });
-      const target = path[path.length - 1];
-      if (!target || target.role !== 'user') return; // 落在 AI 消息上就只是回溯，不生成
-
+      const { chatId, card, messages } = get();
+      if (!chatId || !card || get().streaming || get().summarizing || currentAbort) return;
       const controller = new AbortController();
       currentAbort = controller;
-      set({ draft: '', streaming: true });
-      await runTurn({
-        chatId,
-        card,
-        parentId: target.id,
-        userText: target.raw,
-        before: path.slice(0, -1),
-        controller,
-      });
+      const oldLeaf = messages[messages.length - 1]?.id ?? null;
+      set({ draft: '', streaming: true, error: null });
+      try {
+        const path = await pathToLeaf(chatId, messageId);
+        const target = path[path.length - 1];
+        if (!target || target.role !== 'user') {
+          set({ streaming: false, error: '找不到可重新生成的用户消息。' });
+          return;
+        }
+        await db.chats.update(chatId, { currentLeafId: messageId, updatedAt: Date.now() });
+        set({ messages: path, error: null });
+        await runTurn({
+          chatId,
+          card,
+          parentId: target.id,
+          userText: target.raw,
+          before: path.slice(0, -1),
+          controller,
+          restoreLeafOnEmpty: oldLeaf,
+        });
+      } catch (err) {
+        await db.chats.update(chatId, { currentLeafId: oldLeaf, updatedAt: Date.now() }).catch(() => undefined);
+        set({ messages, streaming: false, error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        if (currentAbort === controller) currentAbort = null;
+      }
     },
 
     regenerate: async () => {
       const { chatId, messages, streaming, summarizing, card } = get();
-      if (!chatId || streaming || summarizing || messages.length < 2 || !card) return;
+      if (!chatId || streaming || summarizing || currentAbort || messages.length < 1 || !card) return;
       const lastUser = [...messages].reverse().find((m) => m.role === 'user');
       if (!lastUser) return;
       const controller = new AbortController();
       currentAbort = controller;
-      await db.chats.update(chatId, { currentLeafId: lastUser.id, updatedAt: Date.now() });
-      // 重新生成＝替同一则使用者訊息再挂一个 assistant 分支；
-      // 以前是「把 leaf 指回去再呼叫 send」，那会**多插一条一模一样的用户訊息**。
-      const historyPath = await pathToLeaf(chatId, lastUser.parentId);
-      set({ messages: [...historyPath, lastUser], draft: '', streaming: true, error: null });
-      await runTurn({
-        chatId,
-        card,
-        parentId: lastUser.id,
-        userText: lastUser.raw,
-        before: historyPath,
-        controller,
-      });
+      const oldLeaf = messages[messages.length - 1]?.id ?? null;
+      set({ draft: '', streaming: true, error: null });
+      try {
+        await db.chats.update(chatId, { currentLeafId: lastUser.id, updatedAt: Date.now() });
+        // 重新生成直接挂在同一则使用者讯息下，不重复插入用户讯息。
+        const historyPath = await pathToLeaf(chatId, lastUser.parentId);
+        set({ messages: [...historyPath, lastUser], draft: '', streaming: true, error: null });
+        await runTurn({
+          chatId,
+          card,
+          parentId: lastUser.id,
+          userText: lastUser.raw,
+          before: historyPath,
+          controller,
+          restoreLeafOnEmpty: oldLeaf,
+        });
+      } catch (err) {
+        await db.chats.update(chatId, { currentLeafId: oldLeaf, updatedAt: Date.now() }).catch(() => undefined);
+        set({ messages, streaming: false, error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        if (currentAbort === controller) currentAbort = null;
+      }
     },
   };
 });

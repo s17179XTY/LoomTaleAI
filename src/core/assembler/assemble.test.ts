@@ -113,6 +113,7 @@ describe('装配内核', () => {
     expect(contents).toContain('玩家输入');
     expect(r.dropped.length).toBeGreaterThan(0);
     expect(contents.find((c) => c.startsWith('老'))).toBeUndefined();
+    expect(r.dropped.find((e) => e.source === 'history')?.sourceMessageId).toBe('h1');
   });
 
   it('世界书命中后被插入到历史之前', () => {
@@ -130,7 +131,9 @@ describe('装配内核', () => {
 });
 
 describe('token 估算', () => {
-  it('汉字按 0.6 估算', () => {
-    expect(estimateTokens('你好世界')).toBe(3);
+  it('采用较保守的混合文字估算，避免低估中文与符号', () => {
+    expect(estimateTokens('你好世界')).toBe(4);
+    expect(estimateTokens('0123456789')).toBe(5);
+    expect(estimateTokens('😀')).toBe(1);
   });
 });

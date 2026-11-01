@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { waitFor } from '@testing-library/react';
 import { db, DEFAULT_DB_NAME, switchDatabase } from '../core/storage/db';
 import { createMockAdapter } from '../core/providers/mock';
@@ -75,6 +75,38 @@ describe('会话 store', () => {
     await useSession.getState().send('第一句');
     await useSession.getState().send('第二句');
     expect(useSession.getState().messages).toHaveLength(4);
+  });
+
+  it('两次发送同时触发时只接受第一句，不产生隐藏的并发分支', async () => {
+    await useSession.getState().init();
+    await Promise.all([useSession.getState().send('第一句'), useSession.getState().send('第二句')]);
+    const rows = await db.messages.where('chatId').equals(useSession.getState().chatId!).toArray();
+    expect(rows).toHaveLength(2);
+    expect(rows.filter((row) => row.role === 'user').map((row) => row.raw)).toEqual(['第一句']);
+    expect(useSession.getState().messages).toHaveLength(2);
+  });
+
+  it('上一轮没有回复时保留新输入，避免草稿丢失', async () => {
+    await useSession.getState().init();
+    await useSession.getState().send('第一句');
+    const first = useSession.getState().messages[0];
+    await db.chats.update(useSession.getState().chatId!, { currentLeafId: first.id });
+    await useSession.getState().send('尚未发送的草稿');
+    expect(useSession.getState().restoreInput).toBe('尚未发送的草稿');
+    expect(useSession.getState().error).toMatch(/上一轮还没有回复/);
+    expect(await db.messages.count()).toBe(2);
+  });
+
+  it('从不存在或非用户消息重开时保留原有世界线', async () => {
+    await useSession.getState().init();
+    await useSession.getState().send('第一句');
+    const before = useSession.getState().messages;
+    const chatId = useSession.getState().chatId!;
+    for (const id of ['missing-message', before[1].id]) {
+      await useSession.getState().branchTo(id);
+      expect((await db.chats.get(chatId))?.currentLeafId).toBe(before[1].id);
+      expect(useSession.getState().messages.map((m) => m.id)).toEqual(before.map((m) => m.id));
+    }
   });
 
   it('AI 输出里的记忆块不再被存成条目；窗口内的原文保留它、也不独立注入', async () => {
@@ -194,7 +226,8 @@ describe('会话 store', () => {
     const s = useSession.getState();
     expect(s.streaming).toBe(false);
     expect(s.error).toBeNull();
-    expect(s.messages).toHaveLength(1);
+    expect(s.messages).toHaveLength(0);
+    expect(s.restoreInput).toBe('第一句');
   });
 
   it('regenerate 只重做助理回覆，不会多插一条使用者訊息', async () => {    await useSession.getState().init();
@@ -295,7 +328,8 @@ describe('会话 store', () => {
       async listModels() { return []; },
       async *streamChat(_cfg, req) {
         seen.push(req.messages.map((m) => m.content));
-        yield { type: 'text', delta: '<plot>正文</plot>' };
+        const isSummary = req.messages.some((m) => m.content.includes('要压缩的对话'));
+        yield { type: 'text', delta: isSummary ? '用户：1\n叙事：2' : '<plot>正文</plot>' };
         yield { type: 'done', finishReason: 'stop' };
       },
     });
@@ -336,6 +370,51 @@ describe('会话 store', () => {
     expect(p.windowCount).toBe(2);
     expect(p.rows.some((r) => r.label.startsWith('历史'))).toBe(true);
     expect(p.rows.some((r) => r.label === '系统提示词')).toBe(true);
+  });
+
+  it('固定提示词已超上下文时不发送请求，撤回本轮输入并保留文字', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('不应发送请求'));
+    try {
+      await useSession.getState().init();
+      const pid = await saveProvider({ label: '小上下文', protocol: 'openai', baseUrl: 'https://invalid.example', apiKey: '' });
+      const mid = await savePreset({ providerId: pid, model: 'small', params: { contextLength: 10 } });
+      await setActive(pid, mid);
+      await useSession.getState().send('请保留这条输入');
+      expect(useSession.getState().error).toMatch(/上下文|超出/);
+      expect(useSession.getState().restoreInput).toBe('请保留这条输入');
+      expect(await db.messages.count()).toBe(0);
+      expect(useSession.getState().streaming).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('重新生成因上下文不足被拒时恢复先前可见的回复', async () => {
+    await useSession.getState().init();
+    await useSession.getState().send('第一句');
+    const oldMessages = useSession.getState().messages;
+    const oldLeaf = oldMessages.at(-1)!.id;
+    const pid = await saveProvider({ label: '小上下文', protocol: 'openai', baseUrl: 'https://invalid.example', apiKey: '' });
+    const mid = await savePreset({ providerId: pid, model: 'small', params: { contextLength: 10 } });
+    await setActive(pid, mid);
+    await useSession.getState().regenerate();
+    expect(useSession.getState().error).toMatch(/上下文|超出/);
+    expect(useSession.getState().messages.at(-1)?.id).toBe(oldLeaf);
+    expect((await db.chats.get(useSession.getState().chatId!))?.currentLeafId).toBe(oldLeaf);
+  });
+
+  it('重新生成在新回复出现前被停止时保留原回复', async () => {
+    await useSession.getState().init();
+    await useSession.getState().send('第一句');
+    const oldLeaf = useSession.getState().messages.at(-1)!.id;
+    setAdapter(hangingAdapter(''));
+    const pending = useSession.getState().regenerate();
+    await waitFor(() => expect(useSession.getState().streaming).toBe(true));
+    useSession.getState().stop();
+    await pending;
+    expect(useSession.getState().messages.at(-1)?.id).toBe(oldLeaf);
+    expect((await db.chats.get(useSession.getState().chatId!))?.currentLeafId).toBe(oldLeaf);
   });
 
 describe('摘要压缩（第二轮修正：不重复压、不膨胀、攒够成一条）', () => {
@@ -403,6 +482,100 @@ describe('摘要压缩（第二轮修正：不重复压、不膨胀、攒够成�
     expect(last).not.toContain('AAA'); // 已压成摘要的那对不再塞原文
   });
 
+  it('只注入当前分支的摘要，共同祖先保留，其他分支不进入提示词', async () => {
+    await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'all' });
+    const { main } = captureAdapter();
+    await useSession.getState().init();
+    await useSession.getState().send('共同经历');
+    await useSession.getState().send('当前分支');
+    const msgs = useSession.getState().messages;
+    const chatId = useSession.getState().chatId!;
+    await addSummary({ chatId, text: '共同祖先记忆', dateLabel: '10-01', fromMessageId: msgs[0].id,
+      toMessageId: msgs[1].id, messageCount: 2, origin: 'model' });
+    await addSummary({ chatId, text: '另一世界线角色死亡', dateLabel: '10-02', fromMessageId: msgs[2].id,
+      toMessageId: 'other-branch-leaf', messageCount: 2, origin: 'model' });
+    expect((await useSession.getState().preview()).summaryCount).toBe(1);
+    await useSession.getState().send('继续');
+    expect(main.at(-1)!.join('\n')).toContain('共同祖先记忆');
+    expect(main.at(-1)!.join('\n')).not.toContain('另一世界线角色死亡');
+    expect(await listSummaries(chatId)).toHaveLength(2);
+  });
+
+  it('关闭摘要时不再把已有摘要注入上下文', async () => {
+    await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'all' });
+    const { main } = captureAdapter();
+    await useSession.getState().init();
+    await useSession.getState().send('先前对话');
+    const msgs = useSession.getState().messages;
+    await addSummary({ chatId: useSession.getState().chatId!, text: '应被关闭的摘要', dateLabel: '10-01',
+      fromMessageId: msgs[0].id, toMessageId: msgs[1].id, messageCount: 2, origin: 'model' });
+    await db.settings.put({ key: 'summaryEnabled', value: '0' });
+    await useSession.getState().send('继续');
+    expect(main.at(-1)!.join('\n')).not.toContain('应被关闭的摘要');
+    expect(main.at(-1)!.join('\n')).toContain('先前对话');
+  });
+
+  it('删除前面的摘要后，后续人工修正的摘要仍生效，已删除内容不自动复活', async () => {
+    await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'all' });
+    const { main } = captureAdapter();
+    await useSession.getState().init();
+    await useSession.getState().send('应被遗忘的原文');
+    await useSession.getState().send('后续原文');
+    const rows = useSession.getState().messages;
+    const chatId = useSession.getState().chatId!;
+    const first = await addSummary({ chatId, text: '准备删除', dateLabel: '10-01', origin: 'model',
+      fromMessageId: rows[0].id, toMessageId: rows[1].id, messageCount: 2 });
+    await addSummary({ chatId, text: '用户修正的后续记忆', dateLabel: '10-02', origin: 'model',
+      fromMessageId: rows[2].id, toMessageId: rows[3].id, messageCount: 2 });
+    await useSession.getState().removeMemory(first.id);
+    await useSession.getState().send('继续');
+    const sent = main.at(-1)!.join('\n');
+    expect(sent).toContain('用户修正的后续记忆');
+    expect(sent).not.toContain('应被遗忘的原文');
+    expect(sent).not.toContain('后续原文');
+    expect((await listSummaries(chatId)).some((row) => row.text === '准备删除')).toBe(false);
+  });
+
+  it('有效模型摘要虽比骨架长，但比原文短时优先保留模型摘要', async () => {
+    await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'recent' });
+    await db.settings.put({ key: SETTING_CONTEXT_LIMIT, value: '2' });
+    captureAdapter({ summaryText: '用户：' + '选择'.repeat(25) + '\n叙事：' + '关系'.repeat(25) });
+    await useSession.getState().init();
+    await useSession.getState().send('甲'.repeat(400));
+    await useSession.getState().send('第二句');
+    await useSession.getState().send('第三句');
+    const summaries = await listSummaries(useSession.getState().chatId!);
+    expect(summaries[0].origin).toBe('model');
+    expect(summaries[0].text).toContain('关系'.repeat(25));
+  });
+
+  it('原文比模型摘要短时完整保留原文，不按摘要字数限制截断', async () => {
+    await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'recent' });
+    await db.settings.put({ key: SETTING_CONTEXT_LIMIT, value: '2' });
+    captureAdapter({ summaryAlwaysLong: true });
+    await useSession.getState().init();
+    await useSession.getState().send('甲'.repeat(350));
+    await useSession.getState().send('第二句');
+    await useSession.getState().send('第三句');
+    const summaries = await listSummaries(useSession.getState().chatId!);
+    expect(summaries[0].origin).toBe('verbatim');
+    expect(summaries[0].text).toContain('甲'.repeat(350));
+  });
+
+  it('过大的原文保留摘要不写入无法同步的记录，原文继续用于上下文', async () => {
+    await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'recent' });
+    await db.settings.put({ key: SETTING_CONTEXT_LIMIT, value: '2' });
+    const { main } = captureAdapter({ summaryAlwaysLong: true });
+    await useSession.getState().init();
+    const raw = '甲'.repeat(40000);
+    await useSession.getState().send(raw);
+    await useSession.getState().send('第二句');
+    await useSession.getState().send('第三句');
+    expect(await listSummaries(useSession.getState().chatId!)).toHaveLength(0);
+    expect(main.at(-1)!.some((text) => text === raw)).toBe(true);
+    expect(useSession.getState().messages[0].raw).toBe(raw);
+  });
+
   it('压缩结果不比原文长：模型输出很长时退化为「原文保留」', async () => {
     await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'recent' });
     await db.settings.put({ key: SETTING_CONTEXT_LIMIT, value: '2' });
@@ -436,6 +609,18 @@ describe('摘要压缩（第二轮修正：不重复压、不膨胀、攒够成�
     expect(last).toContain('更早的对话摘要');
     expect(last).not.toContain('第1句');
     expect(last).toContain('第4句');
+  });
+
+  it('摘要尚未攒够批次时，预算足够则继续带上尚未压缩的原文', async () => {
+    await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'recent' });
+    await db.settings.put({ key: SETTING_CONTEXT_LIMIT, value: '2' });
+    await db.settings.put({ key: 'summaryBatchPairs', value: '3' });
+    const { main } = captureAdapter();
+    await useSession.getState().init();
+    for (const input of ['待压原文一', '待压原文二', '当前输入']) await useSession.getState().send(input);
+    expect(main.at(-1)!.join('\n')).toContain('待压原文一');
+    expect(main.at(-1)!.join('\n')).toContain('待压原文二');
+    expect(await listSummaries(useSession.getState().chatId!)).toHaveLength(0);
   });
 });
 

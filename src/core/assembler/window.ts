@@ -22,6 +22,22 @@ export interface Exchange {
   complete: boolean;
 }
 
+/** 摘要只覆盖明确列出的区间，区间之间的原文不能被误认为已压缩。 */
+export function coveredMessageIds(
+  messages: { id: string }[], summaries: { fromMessageId?: string; toMessageId?: string }[],
+): Set<string> {
+  const index = new Map(messages.map((m, i) => [m.id, i]));
+  const ids = new Set<string>();
+  for (const row of summaries) {
+    if (!row.toMessageId) continue;
+    const start = row.fromMessageId ? index.get(row.fromMessageId) : 0;
+    const end = index.get(row.toMessageId);
+    if (start === undefined || end === undefined || start > end) continue;
+    for (let i = start; i <= end; i += 1) ids.add(messages[i].id);
+  }
+  return ids;
+}
+
 export function buildExchanges(messages: WindowMessage[]): Exchange[] {
   const out: Exchange[] = [];
   let open: Exchange | null = null;
@@ -60,14 +76,19 @@ export function buildExchanges(messages: WindowMessage[]): Exchange[] {
  */
 export function coveredEndIndex(
   messages: { id: string }[],
-  summaries: { toMessageId?: string }[],
+  summaries: { fromMessageId?: string; toMessageId?: string }[],
 ): number {
   const indexOf = new Map(messages.map((m, i) => [m.id, i]));
+  const ranges = summaries.flatMap((s) => {
+    if (!s.toMessageId) return [];
+    const start = s.fromMessageId ? indexOf.get(s.fromMessageId) : 0;
+    const end = indexOf.get(s.toMessageId);
+    return start === undefined || end === undefined || start > end ? [] : [{ start, end }];
+  }).sort((a, b) => a.start - b.start);
   let end = -1;
-  for (const s of summaries) {
-    if (!s.toMessageId) continue;
-    const idx = indexOf.get(s.toMessageId);
-    if (idx !== undefined && idx > end) end = idx;
+  for (const range of ranges) {
+    if (range.start > end + 1) break;
+    end = Math.max(end, range.end);
   }
   return end;
 }

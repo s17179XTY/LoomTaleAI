@@ -1,6 +1,6 @@
 import { extractAll, type ExtractedMemory } from './extract';
 import { sanitizeHtml } from './sanitize';
-import { applyRegexRules, type RegexRule } from '../cards/regex';
+import { applyRegexRulesWithWarnings, type RegexRule } from '../cards/regex';
 
 export type RenderBlock =
   | { kind: 'collapse'; summary: string; html: string }
@@ -13,6 +13,7 @@ export interface RenderResult {
   blocks: RenderBlock[];
   think: string;
   memories: ExtractedMemory[];
+  skippedRegexRules: number;
 }
 
 const TEXT_NODE = 3;
@@ -20,12 +21,13 @@ const ELEMENT_NODE = 1;
 
 export function renderMessage(raw: string, opts: { rules?: RegexRule[] } = {}): RenderResult {
   const { think, body, memories, options } = extractAll(raw);
-  const ruled = opts.rules && opts.rules.length > 0 ? applyRegexRules(body, opts.rules) : body;
+  const applied = opts.rules && opts.rules.length > 0 ? applyRegexRulesWithWarnings(body, opts.rules) : { text: body, skipped: 0 };
+  const ruled = applied.text;
   const safe = sanitizeHtml(ruled);
   const doc = new DOMParser().parseFromString('<div id="root">' + safe + '</div>', 'text/html');
   const root = doc.getElementById('root');
   const blocks: RenderBlock[] = [];
-  if (!root) return { blocks, think: think.join('\n'), memories };
+  if (!root) return { blocks, think: think.join('\n'), memories, skippedRegexRules: applied.skipped };
 
   let buffer: string[] = [];
   const flush = () => {
@@ -66,5 +68,5 @@ export function renderMessage(raw: string, opts: { rules?: RegexRule[] } = {}): 
   flush();
 
   if (options.length > 0) blocks.push({ kind: 'options', items: options });
-  return { blocks, think: think.join('\n'), memories };
+  return { blocks, think: think.join('\n'), memories, skippedRegexRules: applied.skipped };
 }

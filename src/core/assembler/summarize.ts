@@ -15,6 +15,8 @@ import type { ProviderAdapter, ProviderConfig, StreamEvent } from '../providers/
 export interface SummaryPart {
   userText: string;
   assistantText: string;
+  /** 模型输出不完整或被截断时不可替代原文。 */
+  incomplete?: boolean;
 }
 
 export interface SummaryMessage {
@@ -78,10 +80,14 @@ function parseOne(text: string, maxChars: number = SUMMARY_MAX_CHARS): SummaryPa
   const userMatch = body.match(/用户\s*[:：]\s*([\s\S]*?)(?=\n\s*叙事\s*[:：]|$)/);
   const narrativeMatch = body.match(/叙事\s*[:：]\s*([\s\S]*)$/);
   if (narrativeMatch) {
-    return { userText: clip(userMatch?.[1] ?? '', maxChars), assistantText: clip(narrativeMatch[1], maxChars) };
+    const user = userMatch?.[1] ?? '';
+    const narrative = narrativeMatch[1];
+    return { userText: clip(user, maxChars), assistantText: clip(narrative, maxChars),
+      ...(!userMatch || !user.trim() || !narrative.trim() || user.trim().length > maxChars || narrative.trim().length > maxChars
+        ? { incomplete: true } : {}) };
   }
   // 模型没按标记输出：整段当叙事，userText 留空（上层会标记「格式未识别」）
-  return { userText: '', assistantText: clip(body, maxChars) };
+  return { userText: '', assistantText: clip(body, maxChars), incomplete: true };
 }
 
 /** 解析单段（旧接口，保留给测试与兜底路径） */
@@ -95,12 +101,23 @@ export function parseSummaryParts(raw: string): SummaryPart {
  */
 export function parseSummarySections(raw: string, count: number, maxChars: number = SUMMARY_MAX_CHARS): SummaryPart[] {
   const text = raw.trim();
-  const marked = text.split(/^\s*#{2,4}\s*\d+\s*$/m).map((s) => s.trim()).filter(Boolean);
-  const sections = marked.length >= 1 && /用户\s*[:：]|叙事\s*[:：]/.test(text) ? marked : [text];
-  const out: SummaryPart[] = [];
-  for (let i = 0; i < count; i += 1) {
-    if (i < sections.length && sections[i]) out.push(parseOne(sections[i], maxChars));
-    else out.push({ userText: '', assistantText: '（这一段没有生成摘要，原文已按窗口规则出栈）' });
+  const missing = (): SummaryPart => ({ userText: '', assistantText: '（这一段没有生成摘要）', incomplete: true });
+  const out = Array.from({ length: count }, missing);
+  const markers = Array.from(text.matchAll(/^[ \t]*#{2,4}[ \t]*(\d+)[ \t]*$/gm));
+  if (markers.length === 0) {
+    if (text && count > 0) out[0] = { ...parseOne(text, maxChars), ...(count > 1 ? { incomplete: true } : {}) };
+    return out;
+  }
+  const seen = new Set<number>();
+  for (let i = 0; i < markers.length; i += 1) {
+    const index = Number(markers[i][1]) - 1;
+    if (!Number.isSafeInteger(index) || index < 0 || index >= count) continue;
+    if (seen.has(index)) { out[index] = missing(); continue; }
+    seen.add(index);
+    const start = markers[i].index! + markers[i][0].length;
+    const end = markers[i + 1]?.index ?? text.length;
+    const section = text.slice(start, end).trim();
+    if (section) out[index] = parseOne(section, maxChars);
   }
   return out;
 }

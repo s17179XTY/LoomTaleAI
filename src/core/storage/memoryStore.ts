@@ -1,6 +1,6 @@
 import { db, newId } from './db';
 import type { MemoryOrigin, MemoryRecord } from './types';
-import { SUMMARY_KEEP, SUMMARY_MERGE_BATCH, SUMMARY_MAX_CHARS } from './types';
+import { SUMMARY_MERGE_BATCH, SUMMARY_MAX_CHARS } from './types';
 import type { MemoryItem, SummaryItem } from '../assembler/types';
 import type { ExtractedMemory } from '../render/extract';
 
@@ -15,13 +15,44 @@ export async function listMemories(chatId: string): Promise<MemoryRecord[]> {
 
 /** 摘要库条目（旧版的 recent/permanent 不算），按时间（order）升序：注入时也是这个方向 */
 export async function listSummaries(chatId: string): Promise<MemoryRecord[]> {
+  return (await listSummaryCoverage(chatId)).filter((r) => r.origin !== 'deleted');
+}
+
+/** 删除标记保留覆盖范围，避免用户主动遗忘的内容被自动重新摘要。 */
+export async function listSummaryCoverage(chatId: string): Promise<MemoryRecord[]> {
   const all = await db.memories.where('chatId').equals(chatId).toArray();
   return all.filter((r) => r.tier === 'summary').sort((a, b) => a.order - b.order);
 }
 
+/** 只接受可证明完整属于当前消息路径的摘要；旧数据仍留在库中。 */
+export function summariesForPath(records: MemoryRecord[], path: { id: string }[]): MemoryRecord[] {
+  const index = new Map(path.map((m, i) => [m.id, i]));
+  const eligible = records.filter((row) => {
+    if (!row.fromMessageId || !row.toMessageId) return false;
+    const start = index.get(row.fromMessageId);
+    const end = index.get(row.toMessageId);
+    if (start === undefined || end === undefined || end < start) return false;
+    if (row.messageCount !== undefined && row.messageCount !== end - start + 1) return false;
+    // 旧版合并可能已混入别的分支，无法仅靠首尾证明安全。
+    if (row.origin === 'merged' && !row.messageIds) return false;
+    if (row.messageIds && (row.messageIds.length !== end - start + 1
+      || row.messageIds.some((id, i) => path[start + i].id !== id))) return false;
+    return true;
+  }).sort((a, b) => (index.get(a.fromMessageId!) ?? 0) - (index.get(b.fromMessageId!) ?? 0));
+  const selected: MemoryRecord[] = [];
+  let covered = -1;
+  for (const row of eligible) {
+    const start = index.get(row.fromMessageId!)!;
+    if (start <= covered) continue;
+    selected.push(row);
+    covered = index.get(row.toMessageId!)!;
+  }
+  return selected;
+}
+
 export function toSummaryItems(records: MemoryRecord[]): SummaryItem[] {
   return records
-    .filter((r) => r.tier === 'summary')
+    .filter((r) => r.tier === 'summary' && r.origin !== 'deleted')
     .map((r) => ({
       id: r.id,
       text: r.text,
@@ -41,6 +72,7 @@ export interface AddSummaryInput {
   fromMessageId?: string;
   toMessageId?: string;
   messageCount?: number;
+  messageIds?: string[];
   rangeLabel?: string;
   origin: MemoryOrigin;
   order?: number;
@@ -53,7 +85,7 @@ function clip(text: string, maxChars: number = SUMMARY_MAX_CHARS): string {
 }
 
 export async function addSummary(input: AddSummaryInput): Promise<MemoryRecord> {
-  const existing = await listSummaries(input.chatId);
+  const existing = await listSummaryCoverage(input.chatId);
   const order = input.order ?? existing.reduce((max, r) => Math.max(max, r.order), 0) + 1;
   const row: MemoryRecord = {
     id: newId('sum_'),
@@ -69,6 +101,7 @@ export async function addSummary(input: AddSummaryInput): Promise<MemoryRecord> 
     fromMessageId: input.fromMessageId,
     toMessageId: input.toMessageId,
     messageCount: input.messageCount,
+    messageIds: input.messageIds,
     rangeLabel: input.rangeLabel,
     origin: input.origin,
     tokenCount: Math.ceil(input.text.length / 2),
@@ -96,52 +129,20 @@ export async function updateSummaryText(
 }
 
 export async function deleteSummary(id: string): Promise<void> {
-  await db.memories.delete(id);
+  const row = await db.memories.get(id);
+  if (!row) return;
+  if (row.tier === 'summary' && row.fromMessageId && row.toMessageId) {
+    await db.memories.put({ ...row, origin: 'deleted', text: '', userText: '', assistantText: '', tokenCount: 0 });
+  } else {
+    await db.memories.delete(id);
+  }
 }
 
-/**
- * 摘要库上限：超过 SUMMARY_KEEP 条时，把最老的 SUMMARY_MERGE_BATCH 条
- * **本地拼接**成一条（不调模型，省钱也不会失败）。
- */
-export async function trimSummaries(chatId: string): Promise<{ merged: number }> {
-  const list = await listSummaries(chatId);
-  if (list.length <= SUMMARY_KEEP) return { merged: 0 };
-
-  const head = list.slice(0, SUMMARY_MERGE_BATCH);
-  const users = head.map((r) => (r.userText ? `（${r.dateLabel}）${r.userText}` : '')).filter(Boolean);
-  const narratives = head
-    .map((r) => (r.assistantText ? `（${r.dateLabel}）${r.assistantText}` : r.userText ? '' : `（${r.dateLabel}）${r.text}`))
-    .filter(Boolean);
-  const first = head[0]?.dateLabel ?? '';
-  const last = head[head.length - 1]?.dateLabel ?? '';
-  const range = first && last && first !== last ? `${first} ~ ${last}` : first || last;
-  const mergedText =
-    (users.length ? '[用户]\n' + users.join('\n') + '\n' : '') +
-    (narratives.length ? '[叙事]\n' + narratives.join('\n') : '');
-
-  await addSummary({
-    chatId,
-    text: clippedJoin(mergedText),
-    userText: users.join('\n'),
-    assistantText: narratives.join('\n'),
-    dateLabel: range,
-    rangeLabel: `${head.length} 条摘要合并`,
-    fromMessageId: head[0]?.fromMessageId,
-    toMessageId: head[head.length - 1]?.toMessageId,
-    messageCount: head.reduce((s, r) => s + (r.messageCount ?? 0), 0),
-    origin: 'merged',
-    order: head[0].order,
-    maxChars: MERGED_MAX_CHARS,
-  });
-
-  for (const row of head) await db.memories.delete(row.id);
-  // 合并后的那一条 order 最小，读回来仍排在最前面
-  return { merged: 1 };
-}
-
-/** 合并摘要不截断单段（它是唯一的历史载体，宁长勿丢），只做整体保险 */
-function clippedJoin(text: string): string {
-  return text;
+/** 兼容旧调用；当前不自动合并，以免删除不同分支共享的摘要。 */
+export async function trimSummaries(_chatId: string, _path: { id: string }[] = []): Promise<{ merged: number }> {
+  // 一段摘要可能被现在或未来的其他分支共享；删除它会丢失人工修改。
+  // 在具备分支安全合并机制前，保留原条目，不以压缩上限换取数据损失。
+  return { merged: 0 };
 }
 
 /* ------------------------------------------------------------------ *

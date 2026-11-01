@@ -7,5 +7,6 @@ export function estimateTokens(text: string): number {
     if (HAN.test(ch)) han += 1;
     else other += 1;
   }
-  return Math.ceil(han * 0.6 + other * 0.25);
+  // 不同模型的分词方式不同；保守估计，仍不是模型实际 tokenizer 的精确值。
+  return Math.ceil(han + other * 0.5);
 }

@@ -73,6 +73,14 @@ export async function loadCardPackage(cardId: string): Promise<CardPackage | nul
     if (!asset) continue;
     assets.push({ path: r.path, mime: asset.mime, bytes: new Uint8Array(asset.bytes) });
   }
+  // 旧版本可能保留了卡片记录和素材本体，却丢了 cardFiles 的图片索引。
+  // 从记录引用补进本次读取，避免列表看得到封面、导出时却拿不到。
+  for (const assetId of [record.coverAssetId, record.avatarAssetId]) {
+    const path = assetPathOf(cardId, assetId);
+    if (!assetId || !path || assets.some((a) => a.path === path)) continue;
+    const asset = await db.assets.get(assetId);
+    if (asset) assets.push({ path, mime: asset.mime, bytes: new Uint8Array(asset.bytes) });
+  }
   json.id = cardId;
   // card.json 里的 cover / avatar 可能被旧版本编辑器抹掉，或与真实文件名对不上（导入的卡）。
   // 用 record 里的引用把界面要解析的字段补回来——只补内存里的对象，不写回数据库。

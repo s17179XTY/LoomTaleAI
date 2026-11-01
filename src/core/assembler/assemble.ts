@@ -20,12 +20,13 @@ export function assemble(input: AssembleInput): AssembledRequest {
     role: PromptEntry['role'] = 'system',
     priority = 0,
     mutable = false,
+    sourceMessageId?: string,
   ) => {
     const trimmed = content.trim();
     if (!trimmed) return;
     seq += 1;
     entries.push({
-      id: 'e' + seq, source, position, content: trimmed, role, priority, mutable,
+      id: 'e' + seq, source, position, content: trimmed, role, priority, mutable, sourceMessageId,
       tokens: estimateTokens(trimmed),
     });
   };
@@ -75,7 +76,7 @@ export function assemble(input: AssembleInput): AssembledRequest {
   }
 
   input.history.forEach((m, i) => {
-    push('history', 'history', applyMacros(m.content, input.macros), m.role, i, true);
+    push('history', 'history', applyMacros(m.content, input.macros), m.role, i, true, m.id);
   });
 
   // 后置词：全局在前、卡片在后（使用者指定）

@@ -89,7 +89,7 @@ export const SANDBOX_CSP = [
 
 export function buildSrcdoc(html: string, bridge: string): string {
   const head = '<meta http-equiv="Content-Security-Policy" content="' + SANDBOX_CSP + '">' + '<script>' + bridge + '</' + 'script>';
-  if (html.includes('</head>')) return html.replace('</head>', head + '</head>');
-  if (html.includes('<body')) return html.replace('<body', head + '<body');
-  return '<!doctype html><html><head>' + head + '</head><body>' + html + '</body></html>';
+  // 先让浏览器解析我们的策略，再解析任何卡片字节；保留标准模式与原页面内容。
+  const original = html.replace(/^\uFEFF?\s*<!doctype[^>]*>/i, '');
+  return '<!doctype html>' + head + original;
 }

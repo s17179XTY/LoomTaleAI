@@ -25,7 +25,7 @@ export default function MessageBubble({
   /** 卡片自带的头像；没有就显示 avatarText 的首字 */
   avatarUrl?: string;
 }) {
-  const result = useMemo(() => renderMessage(raw, { rules }), [raw, rules]);
+  const result = useMemo(() => renderMessage(raw, { rules: role === 'assistant' ? rules : undefined }), [raw, rules, role]);
   const [showActions, setShowActions] = useState(false);
 
   if (role === 'user') {
@@ -97,6 +97,12 @@ export default function MessageBubble({
           })}
           {streaming && <span className="ml-0.5 inline-block h-4 w-[2px] animate-pulse rounded-full bg-[#0072e3] align-middle" />}
         </div>
+
+        {result.skippedRegexRules > 0 && !streaming && (
+          <p className="mt-1 pl-1 text-[11px] text-amber-700" role="status">
+            有 {result.skippedRegexRules} 条正则规则因不支持或超过安全限制而跳过，原文仍保留。
+          </p>
+        )}
 
         {showActions && !streaming && (
           <div className="mt-1.5 flex gap-3 pl-1 text-[11px] text-slate-400">

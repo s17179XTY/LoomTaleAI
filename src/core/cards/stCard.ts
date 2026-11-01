@@ -1,34 +1,24 @@
 import { emptyCardJson, CARD_SPEC, type DshCardJson } from './spec';
-import { packCard, unpackCard, type CardPackage } from './package';
+import { MAX_ARCHIVE_BYTES, MAX_ENTRY_BYTES, packCard, unpackCard, type CardPackage, type PackageAsset } from './package';
+import { coverImageToPng } from './coverImage';
+import { crc32 } from './crc32';
+export { crc32 } from './crc32';
 import type { WbEntryInput } from '../assembler/types';
 
 const PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
-
-let crcTable: Uint32Array | null = null;
-function table(): Uint32Array {
-  if (crcTable) return crcTable;
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c >>> 0;
-  }
-  crcTable = t;
-  return t;
-}
-
-export function crc32(bytes: Uint8Array): number {
-  const t = table();
-  let c = 0xffffffff;
-  for (let i = 0; i < bytes.length; i += 1) c = t[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
+const LEGACY_FALLBACK_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e7WQAAAABJRU5ErkJggg==';
+export const MAX_PNG_CARD_BYTES = 48 * 1024 * 1024;
+const MAX_PRIVATE_TEXT_BYTES = Math.ceil(MAX_ARCHIVE_BYTES / 3) * 4;
+const MAX_STANDARD_TEXT_BYTES = 4 * 1024 * 1024;
+const CARD_TEXT_KEYS = new Set(['chara', 'ccv3', 'dsh_card']);
 
 interface Chunk { type: string; data: Uint8Array; start: number; end: number; }
 
 function readChunks(bytes: Uint8Array): Chunk[] {
+  if (!isPng(bytes)) throw new Error('PNG 图片损坏或不完整');
   const chunks: Chunk[] = [];
   let offset = 8;
+  let ended = false;
   while (offset + 12 <= bytes.length) {
     const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 8);
     const length = view.getUint32(0);
@@ -36,11 +26,21 @@ function readChunks(bytes: Uint8Array): Chunk[] {
     const dataStart = offset + 8;
     const dataEnd = dataStart + length;
     const end = dataEnd + 4;
-    if (end > bytes.length) break;
+    if (end > bytes.length) throw new Error('PNG 图片损坏或不完整');
+    const expectedCrc = new DataView(bytes.buffer, bytes.byteOffset + dataEnd, 4).getUint32(0);
+    if (crc32(bytes.subarray(offset + 4, dataEnd)) !== expectedCrc) {
+      // 旧版本内置的 1×1 透明底图 IDAT 校验值写错；只放行完全相同的旧底图。
+      const legacy = base64ToBytes(LEGACY_FALLBACK_PNG_B64);
+      const legacyEnd = legacy.length - 12;
+      const isLegacy = type === 'IDAT' && offset === 33 && end === legacyEnd
+        && legacy.subarray(0, legacyEnd).every((b, i) => bytes[i] === b);
+      if (!isLegacy) throw new Error('PNG 图片损坏或不完整');
+    }
     chunks.push({ type, data: bytes.subarray(dataStart, dataEnd), start: offset, end });
     offset = end;
-    if (type === 'IEND') break;
+    if (type === 'IEND') { ended = length === 0; break; }
   }
+  if (!ended || chunks[0]?.type !== 'IHDR') throw new Error('PNG 图片损坏或不完整');
   return chunks;
 }
 
@@ -49,13 +49,17 @@ export function isPng(bytes: Uint8Array): boolean {
   return PNG_SIG.every((b, i) => bytes[i] === b);
 }
 
-export function readPngTextChunks(bytes: Uint8Array): Record<string, string> {
+export function readPngTextChunks(bytes: Uint8Array, keys?: ReadonlySet<string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const chunk of readChunks(bytes)) {
     if (chunk.type !== 'tEXt') continue;
     const sep = chunk.data.indexOf(0);
     if (sep < 0) continue;
     const keyword = latin1(chunk.data.subarray(0, sep));
+    if (keys && !keys.has(keyword)) continue;
+    const limit = keyword === 'dsh_card' ? MAX_PRIVATE_TEXT_BYTES
+      : keyword === 'chara' || keyword === 'ccv3' ? MAX_STANDARD_TEXT_BYTES : Infinity;
+    if (chunk.data.length - sep - 1 > limit) throw new Error('PNG 卡片数据过大，超过大小上限');
     const text = latin1(chunk.data.subarray(sep + 1));
     out[keyword] = text;
   }
@@ -64,8 +68,23 @@ export function readPngTextChunks(bytes: Uint8Array): Record<string, string> {
 
 function latin1(bytes: Uint8Array): string {
   let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
+  for (let i = 0; i < bytes.length; i += 8192) {
+    s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
   return s;
+}
+
+/** 酒馆卡的正文已解析进卡包，不再把文本区块重复存进封面图片。 */
+function stripPngTextChunks(bytes: Uint8Array): Uint8Array {
+  const parts = [bytes.subarray(0, 8), ...readChunks(bytes)
+    .filter((chunk) => !['tEXt', 'zTXt', 'iTXt'].includes(chunk.type))
+    .map((chunk) => bytes.subarray(chunk.start, chunk.end))];
+  const total = parts.reduce((sum, part) => sum + part.length, 0);
+  if (total > MAX_ENTRY_BYTES) throw new Error('PNG 封面过大，卡片素材上限为 16 MB');
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) { out.set(part, offset); offset += part.length; }
+  return out;
 }
 
 function buildChunk(type: string, data: Uint8Array): Uint8Array {
@@ -174,8 +193,9 @@ interface StCard {
 }
 
 export function importStPng(bytes: Uint8Array): CardPackage {
+  if (bytes.byteLength > MAX_PNG_CARD_BYTES) throw new Error('PNG 卡片过大，文件上限为 48 MB');
   if (!isPng(bytes)) throw new Error('不是 PNG 文件');
-  const chunks = readPngTextChunks(bytes);
+  const chunks = readPngTextChunks(bytes, CARD_TEXT_KEYS);
   const payload = chunks.ccv3 ?? chunks.chara;
   if (!payload) throw new Error('这张图里没有找到角色卡数据（可能图片被压缩或转码过，请用原始文件）');
   let parsed: StCard;
@@ -198,6 +218,7 @@ export function importStPng(bytes: Uint8Array): CardPackage {
   json.scenario = st.scenario ?? '';
   json.firstMessage = st.first_mes ?? '';
   json.mesExample = st.mes_example ?? '';
+  json.cover = 'assets/cover.png';
   if (st.creator_notes) json.tags = [...json.tags, '酒馆导入'];
 
   const texts: CardPackage['texts'] = [];
@@ -220,11 +241,11 @@ export function importStPng(bytes: Uint8Array): CardPackage {
     texts.push({ path: 'worldbook.json', text: JSON.stringify({ version: 1, entries: wbEntries }, null, 2) });
   }
 
-  return { json, texts, assets: [{ path: 'assets/cover.png', mime: 'image/png', bytes }] };
+  return { json, texts, assets: [{ path: 'assets/cover.png', mime: 'image/png', bytes: stripPngTextChunks(bytes) }] };
 }
 
 /** 沒有 PNG 封面時用的 1×1 透明 PNG（真正封面會存進私有 dsh_card 區塊，導回本應用可完整還原） */
-const FALLBACK_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e7WQAAAABJRU5ErkJggg==';
+const FALLBACK_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=';
 const DSH_PNG_KEY = 'dsh_card';
 
 function fallbackPng(): Uint8Array {
@@ -272,30 +293,53 @@ function stCardJsonOf(pkg: CardPackage): Record<string, unknown> {
   };
 }
 
+function encodeStandardCard(pkg: CardPackage): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(stCardJsonOf(pkg)));
+  if (Math.ceil(bytes.length / 3) * 4 > MAX_STANDARD_TEXT_BYTES) {
+    throw new Error('酒馆角色数据过大，无法导出可重新导入的 PNG；请使用 ZIP 导出');
+  }
+  return bytesToBase64(bytes);
+}
+
 /**
  * 匯出「本應用完整 PNG 卡」：
  * 同一張 PNG 寫兩份資料 —— ① chara：酒館標準格式；② dsh_card：整包 zip 的 base64（含互動頁、封面等所有檔案）。
- * 匯回本應用優先讀 dsh_card（完整還原），外部工具讀 chara。封面不是 PNG 時用 1×1 透明圖墊底。
+ * 匯回本應用優先讀 dsh_card（完整還原），外部工具讀 chara。非 PNG 封面先轉成 PNG。
  */
-export function exportDshPng(pkg: CardPackage): Uint8Array {
-  const base = pickCoverPng(pkg) ?? fallbackPng();
+export async function exportDshPng(
+  pkg: CardPackage,
+  opts: { convertImageToPng?: (asset: PackageAsset) => Promise<Uint8Array> } = {},
+): Promise<Uint8Array> {
+  let base = fallbackPng();
+  if (pkg.json.cover) {
+    const path = pkg.json.cover;
+    const name = path.split(/[\\/]/).pop()?.toLowerCase();
+    const cover = pkg.assets.find((asset) => asset.path === path)
+      ?? pkg.assets.find((asset) => asset.path.split(/[\\/]/).pop()?.toLowerCase() === name);
+    if (!cover) throw new Error('找不到卡片封面，请重新上传后导出');
+    base = isPng(cover.bytes) ? cover.bytes : await (opts.convertImageToPng ?? coverImageToPng)(cover);
+    if (!isPng(base)) throw new Error('封面转换失败，请重新上传');
+  }
+  const standard = encodeStandardCard(pkg);
   const zip = packCard(pkg, { includeAssets: true });
   return writePngTextChunks(base, {
-    chara: encodeCardText(JSON.stringify(stCardJsonOf(pkg))),
+    chara: standard,
     [DSH_PNG_KEY]: bytesToBase64(zip),
   }, ['chara', 'ccv3', DSH_PNG_KEY]);
 }
 
 /** 匯入 PNG：優先讀本應用私有區塊（完整還原），沒有才退回酒館卡解析 */
 export function importAnyPng(bytes: Uint8Array): CardPackage {
+  if (bytes.byteLength > MAX_PNG_CARD_BYTES) throw new Error('PNG 卡片过大，文件上限为 48 MB');
   if (!isPng(bytes)) throw new Error('不是 PNG 文件');
-  const chunks = readPngTextChunks(bytes);
+  const chunks = readPngTextChunks(bytes, CARD_TEXT_KEYS);
   const ours = chunks[DSH_PNG_KEY];
-  if (ours) {
+  if (Object.prototype.hasOwnProperty.call(chunks, DSH_PNG_KEY)) {
     try {
       return unpackCard(base64ToBytes(ours));
-    } catch {
-      // 私有區塊壞了再退回酒館格式
+    } catch (err) {
+      // 私有资料存在但不可读取时，不能悄悄只导入不完整的酒馆字段。
+      throw new Error('完整卡片数据无法导入：' + (err instanceof Error ? err.message : String(err)));
     }
   }
   return importStPng(bytes);
@@ -304,7 +348,7 @@ export function importAnyPng(bytes: Uint8Array): CardPackage {
 export function exportStPng(pkg: CardPackage): Uint8Array {
   const coverBytes = pickCoverPng(pkg);
   if (!coverBytes) throw new Error('导出酒馆卡需要一张 PNG 封面（请在卡片里放一张封面图）');
-  return writePngTextChunks(coverBytes, { chara: encodeCardText(JSON.stringify(stCardJsonOf(pkg))) }, ['chara', 'ccv3']);
+  return writePngTextChunks(coverBytes, { chara: encodeStandardCard(pkg) }, ['chara', 'ccv3']);
 }
 
 export { CARD_SPEC };

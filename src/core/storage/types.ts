@@ -7,7 +7,7 @@ export type MemoryTier = 'summary' | 'recent' | 'permanent';
  * 'verbatim' = 压缩结果并不比原文短时的保底：直接保留原文（格式化成摘要条目）。
  * 绝不为了「压成一句」而把 1 个字膨胀成一整句话——那样反而更占上下文。
  */
-export type MemoryOrigin = 'model' | 'merged' | 'local-skeleton' | 'verbatim';
+export type MemoryOrigin = 'model' | 'merged' | 'local-skeleton' | 'verbatim' | 'deleted';
 export type ContextMode = 'recent' | 'all';
 export type RegexScope = 'global' | 'chat';
 export type RegexTarget = 'display' | 'prompt';
@@ -46,6 +46,8 @@ export interface MemoryRecord {
   fromMessageId?: string;
   toMessageId?: string;
   messageCount?: number;
+  /** 新摘要记录覆盖的消息序列，合并时用于验证分支没有混入。 */
+  messageIds?: string[];
   /** 显示用，例如「第 3–8 条」 */
   rangeLabel?: string;
   origin?: MemoryOrigin;

@@ -94,4 +94,9 @@ describe('沙箱与字段收集', () => {
     expect(out).toContain('Content-Security-Policy');
     expect(out).toContain('<div>hi</div>');
   });
+
+  it('卡片 head 里的脚本之前必须先启用沙箱 CSP', () => {
+    const out = buildSrcdoc('<!doctype html><html><head><script>window.bad=1</script></head><body>卡</body></html>', 'BRIDGE');
+    expect(out.indexOf('Content-Security-Policy')).toBeLessThan(out.indexOf('window.bad=1'));
+  });
 });

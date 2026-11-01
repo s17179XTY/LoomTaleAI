@@ -1,5 +1,6 @@
 import type { RegexScriptRecord } from '../storage/types';
 import type { RegexScriptJson } from './spec';
+import { RE2JS } from 're2js';
 
 export interface RegexRule {
   pattern: string;
@@ -20,18 +21,41 @@ export function fromCardJson(r: RegexScriptJson): RegexRule {
 }
 
 export function applyRegexRules(text: string, rules: RegexRule[]): string {
+  return applyRegexRulesWithWarnings(text, rules).text;
+}
+
+/** 卡片规则不能在主线程执行可能发生灾难性回溯的原生 RegExp。 */
+export function applyRegexRulesWithWarnings(text: string, rules: RegexRule[]): { text: string; skipped: number } {
   const ordered = rules.filter((r) => r.enabled && r.pattern).sort((a, b) => a.order - b.order);
   let out = text;
-  for (const rule of ordered) {
+  let skipped = 0;
+  let work = 0;
+  for (const [index, rule] of ordered.entries()) {
+    if (index >= 32) { skipped += 1; continue; }
     try {
-      const flags = rule.flags.replace(/[^gimsuy]/g, '') || 'g';
-      const re = new RegExp(rule.pattern, flags.includes('g') ? flags : flags + 'g');
-      out = out.replace(re, rule.replacement);
+      // 限制编译、匹配和替换的资源；不支持前瞻、反向引用及粘性匹配。
+      if (rule.pattern.length > 256 || rule.replacement.length > 256 || /[^gimsu]/.test(rule.flags)
+          || /\$(?:'|`)/.test(rule.replacement)) throw new Error('unsupported');
+      const repetitions = [...rule.pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g)];
+      if (repetitions.length > 2 || repetitions.some((m) => Number(m[1]) > 64 || (m[2] && Number(m[2]) > 64))) {
+        throw new Error('pattern too large');
+      }
+      let flags = 0;
+      if (rule.flags.includes('i')) flags |= RE2JS.CASE_INSENSITIVE;
+      if (rule.flags.includes('m')) flags |= RE2JS.MULTILINE;
+      if (rule.flags.includes('s')) flags |= RE2JS.DOTALL;
+      const re = RE2JS.compile(RE2JS.translateRegExp(rule.pattern), flags);
+      const cost = re.programSize() * Math.max(1, out.length);
+      // 保守估计最坏输出，避免大量替换或捕获分组制造巨型字符串。
+      if (re.programSize() > 1000 || work + cost > 5_000_000
+          || (out.length + 1) * (rule.replacement.length + 1) > 2_000_000) throw new Error('limit');
+      work += cost;
+      out = re.matcher(out).replaceAll(rule.replacement);
     } catch {
-      // 非法正则：跳过这条规则，不影响其它规则
+      skipped += 1;
     }
   }
-  return out;
+  return { text: out, skipped };
 }
 
 /**

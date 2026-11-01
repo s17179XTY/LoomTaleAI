@@ -47,8 +47,6 @@ export async function handlePutBlob(
       if (!quota.allowed) {
         return fail(413, 'quota_exceeded', '雲端空間已滿', { quota: { used: quota.used, limit: quota.limit } });
       }
-    } else if (delta < 0) {
-      await refundQuota(env, userId, -delta);
     }
     try {
       await env.BLOBS.put(blobKey(userId, blobId), bytes, { metadata: { size } });
@@ -57,9 +55,26 @@ export async function handlePutBlob(
       if (delta > 0) await refundQuota(env, userId, delta);
       throw err;
     }
-    await env.DB.prepare('UPDATE blobs SET size = ? WHERE blob_id = ? AND user_id = ?')
-      .bind(size, blobId, userId)
-      .run();
+    const statements = [env.DB.prepare('UPDATE blobs SET size = ? WHERE blob_id = ? AND user_id = ? AND size = ?')
+      .bind(size, blobId, userId, existing.size)];
+    if (delta < 0) {
+      statements.push(env.DB.prepare('UPDATE users SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ? AND changes() > 0')
+        .bind(-delta, userId));
+    }
+    let changed = false;
+    try {
+      const results = await env.DB.batch(statements);
+      changed = Number(results[0]?.meta?.changes ?? 0) > 0;
+    } catch (err) {
+      if (delta > 0) await refundQuota(env, userId, delta);
+      throw err;
+    }
+    if (!changed) {
+      if (delta > 0) await refundQuota(env, userId, delta);
+      const current = await env.DB.prepare('SELECT size FROM blobs WHERE blob_id = ? AND user_id = ?')
+        .bind(blobId, userId).first<{ size: number }>();
+      if (current?.size !== size) return fail(409, 'blob_changed', '素材正在同步，请稍后重试');
+    }
     return ok({ blobId, size, replaced: true });
   }
 
@@ -114,24 +129,16 @@ export async function handleGetBlob(
   return { ...ok({ blobId, size: row?.size ?? bytes.byteLength }), bytes };
 }
 
-/** records 刪除或改寫時把引用數減一；歸零就刪 KV 並把配額退回去 */
+/** 更新实际引用数；暂不删除零引用素材，避免并发新引用时误删云端唯一副本。 */
 export async function releaseBlobsForRecord(
   env: Env,
   userId: string,
   blobRef: string | null,
-  sizeBytes: number,
+  _sizeBytes: number,
 ): Promise<void> {
   if (!blobRef) return;
-  await env.DB.prepare('UPDATE blobs SET ref_count = ref_count - 1 WHERE blob_id = ? AND user_id = ?')
-    .bind(blobRef, userId)
-    .run();
-  const row = await env.DB.prepare('SELECT ref_count, size FROM blobs WHERE blob_id = ? AND user_id = ?')
-    .bind(blobRef, userId)
-    .first<{ ref_count: number; size: number }>();
-  if (!row || row.ref_count > 0) return;
-  await env.BLOBS.delete(blobKey(userId, blobRef));
-  await env.DB.prepare('DELETE FROM blobs WHERE blob_id = ? AND user_id = ?').bind(blobRef, userId).run();
-  await env.DB.prepare('UPDATE users SET used_bytes = MAX(0, used_bytes - ?) WHERE id = ?')
-    .bind(row.size || sizeBytes, userId)
-    .run();
+  // 旧版计数可能已经不准确；以记录表里的实际引用为准，不能误删共用素材。
+  await env.DB.prepare('UPDATE blobs SET ref_count = (SELECT COUNT(*) FROM records WHERE user_id = ? AND blob_ref = ?) WHERE blob_id = ? AND user_id = ?')
+    .bind(userId, blobRef, blobRef, userId).run();
+  // D1 与 KV 没有共同事务；检查之后可能出现新引用，因此暂保留并计入实际占用。
 }

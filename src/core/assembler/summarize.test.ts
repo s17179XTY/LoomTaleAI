@@ -33,7 +33,7 @@ describe('摘要压缩', () => {
   });
 
   it('拆不出标记时整段当叙事，userText 留空', () => {
-    expect(parseSummaryParts('他们走进了房间。')).toEqual({ userText: '', assistantText: '他们走进了房间。' });
+    expect(parseSummaryParts('他们走进了房间。')).toEqual({ userText: '', assistantText: '他们走进了房间。', incomplete: true });
   });
 
   it('提示词带上一批消息、上一条摘要尾巴，并写死「文学描写但保留硬事实」', () => {
@@ -85,6 +85,28 @@ describe('摘要压缩', () => {
     expect(parts).toHaveLength(2);
     expect(parts[0].userText).toBe('甲选 A');
     expect(parts[1].assistantText).toContain('门后是黑的');
+  });
+
+  it('模型只返回第二段时，不能把它当成第一段摘要', () => {
+    const parts = parseSummarySections('### 2\n用户：第二段选择\n叙事：第二段事件', 2);
+    expect(parts[0].incomplete).toBe(true);
+    expect(parts[1].userText).toBe('第二段选择');
+    expect(parts[1].incomplete).not.toBe(true);
+  });
+
+  it('模型乱序输出时按编号对应，重复编号或缺少用户段不能当完整摘要', () => {
+    const reordered = parseSummarySections('### 2\n用户：乙\n叙事：二\n### 1\n用户：甲\n叙事：一', 2);
+    expect(reordered[0].userText).toBe('甲');
+    expect(reordered[1].userText).toBe('乙');
+    const duplicate = parseSummarySections('### 1\n用户：甲\n叙事：一\n### 1\n用户：乙\n叙事：二', 2);
+    expect(duplicate[0].incomplete).toBe(true);
+    expect(parseSummarySections('### 1\n叙事：缺少玩家选择', 1)[0].incomplete).toBe(true);
+    expect(parseSummarySections('### 1\n用户：\n叙事：', 1)[0].incomplete).toBe(true);
+  });
+
+  it('多段请求没有编号时不能确定内容归属', () => {
+    const parts = parseSummarySections('用户：内容\n叙事：事件', 2);
+    expect(parts.every((part) => part.incomplete)).toBe(true);
   });
 
   it('拆不出编号时整段当第一段，缺的用兜底文案补齐', () => {

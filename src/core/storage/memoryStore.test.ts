@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { db } from './db';
 import {
-  addSummary, deleteSummary, listSummaries, toSummaryItems, trimSummaries, updateSummaryText,
+  addSummary, deleteSummary, listSummaries, summariesForPath, toSummaryItems, trimSummaries, updateSummaryText,
 } from './memoryStore';
-import { SUMMARY_KEEP, SUMMARY_MERGE_BATCH } from './types';
+import { SUMMARY_KEEP } from './types';
 
 beforeEach(async () => {
   await db.memories.clear();
@@ -16,7 +16,12 @@ const add = (i: number) => addSummary({
   text: `[用户] 用户${i}\n[叙事] 叙事${i}`,
   dateLabel: `10-${String(i).padStart(2, '0')}`,
   origin: 'model',
+  fromMessageId: `m${i}`,
+  toMessageId: `m${i}`,
+  messageCount: 1,
 });
+
+const pathOf = (count: number) => Array.from({ length: count }, (_, i) => ({ id: `m${i + 1}` }));
 
 describe('摘要库', () => {
   it('写入后按 order 升序读回，且能转成注入用的 SummaryItem', async () => {
@@ -35,30 +40,21 @@ describe('摘要库', () => {
 
   it('上限内不合并', async () => {
     for (let i = 1; i <= SUMMARY_KEEP; i += 1) await add(i);
-    const r = await trimSummaries('c1');
+    const r = await trimSummaries('c1', pathOf(SUMMARY_KEEP));
     expect(r.merged).toBe(0);
     expect(await listSummaries('c1')).toHaveLength(SUMMARY_KEEP);
   });
 
-  it('超过上限时，最老的一批本地拼接成一条（保留分段与时间范围）', async () => {
+  it('超过原上限时保留原摘要，避免删除其他分支共享的人工修改', async () => {
     for (let i = 1; i <= SUMMARY_KEEP + 1; i += 1) await add(i);
 
-    const r = await trimSummaries('c1');
+    const r = await trimSummaries('c1', pathOf(SUMMARY_KEEP + 1));
 
-    expect(r.merged).toBe(1);
+    expect(r.merged).toBe(0);
     const list = await listSummaries('c1');
-    // 101 条 → 最老 SUMMARY_MERGE_BATCH 条併成 1 条 → 回到上限以内
-    expect(list).toHaveLength(SUMMARY_KEEP + 1 - SUMMARY_MERGE_BATCH + 1);
-    expect(list[0].origin).toBe('merged');
-    expect(list[0].userText).toContain('用户1');
-    expect(list[0].assistantText).toContain(`叙事${SUMMARY_MERGE_BATCH}`);
-    expect(list[0].text).toContain('[叙事]');
-    expect(list[0].dateLabel).toContain('10-01');
-    expect(list[0].dateLabel).toContain(`10-${String(SUMMARY_MERGE_BATCH).padStart(2, '0')}`);
-    // 上限放宽到 100 条（一对一项摘要，20 条会很快满库又不停合并）
-    expect(SUMMARY_KEEP).toBe(100);
-    // 被合并掉的旧条目真的删了
-    expect(list.some((s) => s.userText === '用户1')).toBe(false);
+    expect(list).toHaveLength(SUMMARY_KEEP + 1);
+    expect(list[0].userText).toBe('用户1');
+    expect(list.at(-1)?.userText).toBe(`用户${SUMMARY_KEEP + 1}`);
   });
 
   it('addSummary 的 maxChars：攒够 N 对合成一条时按 N 放大上限', async () => {
@@ -71,7 +67,7 @@ describe('摘要库', () => {
     expect(row.userText!.length).toBe(601);
   });
 
-  it('合并摘要不能被单对的 200 字截断（它是唯一的历史载体）', async () => {
+  it('大量摘要不会被合成超限单条或截断', async () => {
     for (let i = 1; i <= SUMMARY_KEEP + 1; i += 1) {
       await addSummary({
         chatId: 'c1',
@@ -80,14 +76,39 @@ describe('摘要库', () => {
         text: '[用户] ' + '甲'.repeat(30) + '\n[叙事] ' + '乙'.repeat(30),
         dateLabel: '10-' + String(i).padStart(2, '0'),
         origin: 'model',
+        fromMessageId: `m${i}`, toMessageId: `m${i}`, messageCount: 1,
       });
     }
-    await trimSummaries('c1');
-    const merged = (await listSummaries('c1'))[0];
-    expect(merged.origin).toBe('merged');
-    expect(merged.text.length).toBeGreaterThan(200);
-    expect(merged.userText).toContain('用户1');
-    expect(merged.userText).toContain('用户' + SUMMARY_MERGE_BATCH);
+    await trimSummaries('c1', pathOf(SUMMARY_KEEP + 1));
+    const rows = await listSummaries('c1');
+    expect(rows).toHaveLength(SUMMARY_KEEP + 1);
+    expect(rows[0].userText).toContain('用户1');
+    expect(rows.at(-1)?.userText).toContain(`用户${SUMMARY_KEEP + 1}`);
+  });
+
+  it('超过原上限时不会合并并删除其他世界线的摘要', async () => {
+    const path = Array.from({ length: SUMMARY_KEEP + 1 }, (_, i) => ({ id: `m${i + 1}` }));
+    for (let i = 1; i <= SUMMARY_KEEP + 1; i += 1) {
+      await addSummary({ chatId: 'c1', text: `当前${i}`, dateLabel: '10-01', origin: 'model',
+        fromMessageId: `m${i}`, toMessageId: `m${i}`, messageCount: 1 });
+      if (i === 1) await addSummary({ chatId: 'c1', text: '另一世界线', dateLabel: '10-01', origin: 'model',
+        fromMessageId: 'other', toMessageId: 'other', messageCount: 1 });
+    }
+    await trimSummaries('c1', path);
+    const rows = await listSummaries('c1');
+    expect(rows.some((r) => r.origin === 'merged')).toBe(false);
+    expect(summariesForPath(rows, path).some((r) => r.text === '另一世界线')).toBe(false);
+    expect(rows.some((r) => r.text === '另一世界线')).toBe(true);
+  });
+
+  it('另一条分支共享的人工编辑摘要在整理后仍可用', async () => {
+    for (let i = 1; i <= SUMMARY_KEEP + 1; i += 1) await add(i);
+    const first = (await listSummaries('c1'))[0];
+    await updateSummaryText(first.id, '用户手动修正的共同记忆', '用户手动修正的共同记忆', '');
+    await trimSummaries('c1', pathOf(SUMMARY_KEEP + 1));
+    const otherBranch = [...pathOf(5), { id: 'other-branch' }];
+    const selected = summariesForPath(await listSummaries('c1'), otherBranch);
+    expect(selected.some((s) => s.text === '用户手动修正的共同记忆')).toBe(true);
   });
 
   it('可以手动改与删（AI 压歪了还能救）', async () => {

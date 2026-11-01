@@ -89,6 +89,53 @@ describe('blob 端點（KV）', () => {
     expect(row?.size).toBe(100);
   });
 
+  it('较小的 blob 覆写失败时不提前退还额度', async () => {
+    await handlePutBlob(env, USER, 'blob_failed', bytes(100).buffer, 1000);
+    env.BLOBS.put = async () => { throw new Error('KV 写入失败'); };
+    await expect(handlePutBlob(env, USER, 'blob_failed', bytes(50).buffer, 1001, true)).rejects.toThrow('KV 写入失败');
+    const user = await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>();
+    expect(user?.used_bytes).toBe(100);
+  });
+
+  it('覆写缩小时配额更新失败会回滚数据库大小，重试可正确退还额度', async () => {
+    await handlePutBlob(env, USER, 'blob_retry', bytes(100).buffer, 1000);
+    const original = env.DB;
+    env.DB = { ...original, prepare(query) {
+      const stmt = original.prepare(query);
+      if (!query.startsWith('UPDATE users SET used_bytes = MAX(0, used_bytes -')) return stmt;
+      return { ...stmt, bind(...values: unknown[]) {
+        const bound = stmt.bind(...values);
+        return { ...bound, run: async () => { throw new Error('模拟额度写入失败'); } };
+      } };
+    } };
+    await expect(handlePutBlob(env, USER, 'blob_retry', bytes(50).buffer, 1001, true)).rejects.toThrow('模拟额度写入失败');
+    expect((await original.prepare('SELECT size FROM blobs WHERE blob_id = ?').bind('blob_retry').first<{ size: number }>())?.size).toBe(100);
+    env.DB = original;
+    await handlePutBlob(env, USER, 'blob_retry', bytes(50).buffer, 1002, true);
+    expect((await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>())?.used_bytes).toBe(50);
+  });
+
+  it('两次并发缩小同一 blob 时不能重复退款', async () => {
+    await handlePutBlob(env, USER, 'blob_race_shrink', bytes(100).buffer, 1000);
+    const originalPut = env.BLOBS.put.bind(env.BLOBS);
+    let count = 0;
+    let release!: () => void;
+    const ready = new Promise<void>((resolve) => { release = resolve; });
+    env.BLOBS.put = async (...args) => { count += 1; if (count === 2) release(); await ready; return originalPut(...args); };
+    const originalBatch = env.DB.batch.bind(env.DB);
+    let previous: Promise<unknown> = Promise.resolve();
+    env.DB.batch = async (statements) => {
+      const next = previous.then(() => originalBatch(statements));
+      previous = next.catch(() => undefined);
+      return next;
+    };
+    await Promise.all([
+      handlePutBlob(env, USER, 'blob_race_shrink', bytes(50).buffer, 1001, true),
+      handlePutBlob(env, USER, 'blob_race_shrink', bytes(50).buffer, 1002, true),
+    ]);
+    expect((await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>())?.used_bytes).toBe(50);
+  });
+
   it('不帶 replace 時維持舊的 dedupe 行為（不覆寫、不重複扣配額）', async () => {
     await handlePutBlob(env, USER, 'blob_d', bytes(100, 1).buffer, 1000);
     const before = new Uint8Array((await handleGetBlob(env, USER, 'blob_d')).bytes!);
@@ -189,17 +236,17 @@ describe('blob 端點（KV）', () => {
     }
   });
 
-  it('回收：ref_count 歸零就刪 KV 並扣回配額', async () => {
+  it('零引用素材暂时保留并计入配额，避免并发引用时丢失', async () => {
     await handlePutBlob(env, USER, 'blob_a', bytes(100).buffer, 1000);
     expect(testKV(env).keys()).toContain(blobKey(USER, 'blob_a'));
 
     await releaseBlobsForRecord(env, USER, 'blob_a', 100);
 
-    expect((await handleGetBlob(env, USER, 'blob_a')).status).toBe(404);
-    expect(testKV(env).keys()).not.toContain(blobKey(USER, 'blob_a'));
+    expect((await handleGetBlob(env, USER, 'blob_a')).status).toBe(200);
+    expect(testKV(env).keys()).toContain(blobKey(USER, 'blob_a'));
     const user = await env.DB.prepare('SELECT used_bytes FROM users WHERE id = ?').bind(USER).first<{ used_bytes: number }>();
-    expect(user?.used_bytes).toBe(0);
-    expect(await env.DB.prepare('SELECT blob_id FROM blobs').first()).toBeNull();
+    expect(user?.used_bytes).toBe(100);
+    expect((await env.DB.prepare('SELECT ref_count FROM blobs').first<{ ref_count: number }>())?.ref_count).toBe(0);
   });
 
   it('回收不存在的 blob 不會炸', async () => {
