@@ -23,14 +23,14 @@ export interface ChatRequest {
 export function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const name = (err as { name?: unknown }).name;
-  return name === 'AbortError' || name === 'TimeoutError';
+  return name === 'AbortError';
 }
 export type StreamEvent =
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
   | { type: 'usage'; inputTokens: number; outputTokens: number }
   | { type: 'done'; finishReason: string }
-  | { type: 'error'; message: string; status?: number };
+  | { type: 'error'; message: string; status?: number; retryable?: boolean };
 export interface ProviderAdapter {
   id: 'openai' | 'anthropic' | 'mock';
   listModels(cfg: ProviderConfig): Promise<string[]>;

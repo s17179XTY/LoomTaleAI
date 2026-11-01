@@ -675,7 +675,7 @@ export const useSession = create<SessionState>((set, get) => {
       return;
     }
 
-    const status = failure ? 'error' : stopped ? 'incomplete' : 'complete';
+    const status = failure ? (acc.trim() ? 'incomplete' : 'error') : stopped ? 'incomplete' : 'complete';
     const assistantMsg: MessageRecord = {
       id: newId('m_'), chatId, parentId, role: 'assistant', raw: acc,
       status, tokensIn: 0, tokensOut: 0, model: modelName, createdAt: Date.now(),

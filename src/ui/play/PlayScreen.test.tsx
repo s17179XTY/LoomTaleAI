@@ -56,6 +56,29 @@ afterEach(async () => {
 });
 
 describe('游玩页', () => {
+  it('网络中断后直接点重新生成能恢复，半条原文仍留在旧分支', async () => {
+    setAdapter({
+      id: 'mock', async listModels() { return []; },
+      async *streamChat() {
+        yield { type: 'text', delta: '中断前的内容' };
+        yield { type: 'error', message: '连接中断，请重试' };
+      },
+    });
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    fireEvent.change(screen.getByPlaceholderText('开始你的第一次 AI 聊天吧'), { target: { value: '继续剧情' } });
+    fireEvent.click(screen.getByText('发送'));
+    await waitFor(() => expect(useSession.getState().streaming).toBe(false));
+    expect(screen.getByText('中断前的内容')).toBeTruthy();
+    const partialId = useSession.getState().messages[1].id;
+    setAdapter(createMockAdapter('重试成功的回复', { chunkSize: 100, delayMs: 0 }));
+    fireEvent.click(screen.getByRole('button', { name: '重新生成' }));
+    await waitFor(() => expect(screen.getByText('重试成功的回复')).toBeTruthy());
+    expect((await db.messages.get(partialId))?.raw).toBe('中断前的内容');
+    const rows = await db.messages.toArray();
+    expect(rows.filter((row) => row.role === 'user')).toHaveLength(1);
+  });
+
   it('渲染开场白并可发送一条消息，回复中出现可点选项', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));

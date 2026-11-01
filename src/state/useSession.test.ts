@@ -49,6 +49,27 @@ beforeEach(async () => {
 });
 
 describe('会话 store', () => {
+  it('网络中断保留半条回复并标为未完成，重新生成保留旧分支且不重复用户消息', async () => {
+    setAdapter({
+      id: 'mock', async listModels() { return []; },
+      async *streamChat() {
+        yield { type: 'text', delta: '已收到的半段' };
+        yield { type: 'error', message: '网络连接中断' };
+      },
+    });
+    await useSession.getState().init();
+    await useSession.getState().send('我的选择');
+    const partial = useSession.getState().messages[1];
+    expect(partial.status).toBe('incomplete');
+    expect(partial.raw).toBe('已收到的半段');
+    expect(useSession.getState().streaming).toBe(false);
+    setAdapter(createMockAdapter('恢复后的完整回复', { chunkSize: 100, delayMs: 0 }));
+    await useSession.getState().regenerate();
+    expect(useSession.getState().messages[1].raw).toBe('恢复后的完整回复');
+    expect((await db.messages.get(partial.id))?.raw).toBe('已收到的半段');
+    expect((await db.messages.toArray()).filter((row) => row.role === 'user')).toHaveLength(1);
+  });
+
   it('init 会种下演示卡并建会话', async () => {
     await useSession.getState().init();
     const s = useSession.getState();

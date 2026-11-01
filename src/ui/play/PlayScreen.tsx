@@ -313,13 +313,20 @@ export default function PlayScreen() {
                       <i className="dsh-dot" />
                       <i className="dsh-dot" />
                     </span>
-                    <span className="text-[12px]">正在等模型吐字，可以按「停止」或先打下一句</span>
+                    <span className="text-[12px]">正在等模型吐字，可以按「停止」</span>
                   </div>
                 </div>
               )}
               {error && (
                 <div className="mx-3 my-2 whitespace-pre-wrap rounded-2xl bg-red-50 px-3.5 py-2.5 text-[12px] leading-relaxed text-red-600">
                   {error}
+                  {!streaming && !summarizing && messages[messages.length - 1]?.role === 'assistant'
+                    && ['error', 'incomplete'].includes(messages[messages.length - 1].status) && (
+                      <button type="button" onClick={() => void regenerate()}
+                        className="dsh-chip mt-2 block text-red-700">
+                        重新生成
+                      </button>
+                    )}
                 </div>
               )}
               <div className="h-2" />

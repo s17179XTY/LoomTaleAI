@@ -1,5 +1,6 @@
 import { parseSSE } from './sse';
-import { isAbortError, type ChatRequest, type ProviderAdapter, type ProviderConfig, type StreamEvent } from './types';
+import { type ChatRequest, type ProviderAdapter, type ProviderConfig, type StreamEvent } from './types';
+import { streamWithRetry } from './stream';
 
 export function buildOpenAIBody(cfg: ProviderConfig, req: ChatRequest): Record<string, unknown> {
   void cfg;
@@ -48,56 +49,63 @@ export const openAIAdapter: ProviderAdapter = {
     return (json.data ?? []).map((m) => m.id);
   },
   async *streamChat(cfg, req): AsyncGenerator<StreamEvent> {
-    let res: Response;
-    try {
-      res = await fetch(joinUrl(cfg.baseUrl, '/chat/completions'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(cfg.apiKey ? { Authorization: 'Bearer ' + cfg.apiKey } : {}),
-          ...cfg.extraHeaders,
-        },
-        body: JSON.stringify(buildOpenAIBody(cfg, req)),
-        signal: req.signal,
-      });
-    } catch (err) {
-      // 使用者按了「停止」：這不是錯誤，是預期行為
-      if (isAbortError(err)) {
-        yield { type: 'done', finishReason: 'aborted' };
-        return;
-      }
-      yield { type: 'error', message: describeFetchError(err) };
-      return;
-    }
-    if (!res.ok || !res.body) {
-      const text = await res.text().catch(() => '');
-      yield { type: 'error', message: 'HTTP ' + res.status + ' ' + text.slice(0, 300), status: res.status };
-      return;
-    }
-    for await (const ev of parseSSE(res.body)) {
-      if (req.signal?.aborted) break;
-      if (ev.data === '[DONE]') break;
-      if (!ev.data) continue;
-      try {
-        const json = JSON.parse(ev.data) as {
-          choices?: { delta?: { content?: string; reasoning_content?: string }; finish_reason?: string }[];
-          usage?: { prompt_tokens?: number; completion_tokens?: number };
-        };
-        const delta = json.choices?.[0]?.delta;
-        if (delta?.reasoning_content) yield { type: 'reasoning', delta: delta.reasoning_content };
-        if (delta?.content) yield { type: 'text', delta: delta.content };
-        if (json.usage) {
-          yield {
-            type: 'usage',
-            inputTokens: json.usage.prompt_tokens ?? 0,
-            outputTokens: json.usage.completion_tokens ?? 0,
-          };
-        }
-        const finish = json.choices?.[0]?.finish_reason;
-        if (finish) yield { type: 'done', finishReason: finish };
-      } catch {
-        // 忽略无法解析的分片
-      }
-    }
+    yield* streamWithRetry(() => streamOpenAI(cfg, req), req.signal);
   },
 };
+
+async function* streamOpenAI(cfg: ProviderConfig, req: ChatRequest): AsyncGenerator<StreamEvent> {
+  let res: Response;
+  try {
+    res = await fetch(joinUrl(cfg.baseUrl, '/chat/completions'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(cfg.apiKey ? { Authorization: 'Bearer ' + cfg.apiKey } : {}),
+        ...cfg.extraHeaders,
+      },
+      body: JSON.stringify(buildOpenAIBody(cfg, req)),
+      signal: req.signal,
+    });
+  } catch (err) {
+    // 使用者按了「停止」：這不是錯誤，是預期行為
+    if (req.signal?.aborted) return;
+    yield { type: 'error', message: describeFetchError(err), retryable: true };
+    return;
+  }
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => '');
+    yield { type: 'error', message: 'HTTP ' + res.status + ' ' + text.slice(0, 300), status: res.status };
+    return;
+  }
+  for await (const ev of parseSSE(res.body, { signal: req.signal })) {
+    if (req.signal?.aborted) break;
+    if (ev.data === '[DONE]') { yield { type: 'done', finishReason: 'stop' }; return; }
+    if (!ev.data) continue;
+    try {
+      const json = JSON.parse(ev.data) as {
+        choices?: { delta?: { content?: string; reasoning_content?: string }; finish_reason?: string }[];
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+        error?: { message?: string };
+      };
+      if (json.error) {
+        yield { type: 'error', message: json.error.message ?? '服务商返回流式错误' };
+        return;
+      }
+      const delta = json.choices?.[0]?.delta;
+      if (delta?.reasoning_content) yield { type: 'reasoning', delta: delta.reasoning_content };
+      if (delta?.content) yield { type: 'text', delta: delta.content };
+      if (json.usage) {
+        yield {
+          type: 'usage',
+          inputTokens: json.usage.prompt_tokens ?? 0,
+          outputTokens: json.usage.completion_tokens ?? 0,
+        };
+      }
+      const finish = json.choices?.[0]?.finish_reason;
+      if (finish) yield { type: 'done', finishReason: finish };
+    } catch {
+      yield { type: 'error', message: '流式数据格式损坏，输出已中断。', retryable: true };
+      return;
+    }
+  }
+}
