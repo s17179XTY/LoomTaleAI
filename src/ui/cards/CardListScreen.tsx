@@ -125,12 +125,12 @@ export default function CardListScreen() {
   return (
     <div className="flex h-full flex-col">
       <header className="dsh-header sticky top-0 z-10 px-4 pb-3 pt-3.5">
-        <div className="flex items-end justify-between">
-          <div>
+        <div className="flex items-end justify-between gap-3">
+          <div className="min-w-0">
             <div className="text-[17px] font-semibold text-slate-800">我的卡片</div>
             <div className="mt-0.5 text-[11px] text-slate-400">支持 .card.zip 与 PNG 卡（可导入酒馆卡；本应用导出的 PNG 可完整还原）</div>
           </div>
-          <span className="dsh-chip">共 {cards.length} 张</span>
+          <span className="dsh-chip shrink-0 whitespace-nowrap">共 {cards.length} 张</span>
         </div>
       </header>
 

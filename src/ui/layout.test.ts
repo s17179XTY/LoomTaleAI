@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import cssText from '../index.css?inline';
+import cardList from './cards/CardListScreen.tsx?raw';
 
 const sources = import.meta.glob('../**/*.tsx', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
 
@@ -51,5 +52,9 @@ describe('手机端布局约束', () => {
   it('正文字号走 CSS 变量，方便全局缩放', () => {
     expect(cssText).toContain('--dsh-fs');
     expect(cssText).toMatch(/\.dsh-bubble\s*\{[^}]*font-size:\s*var\(--dsh-fs\)/);
+  });
+
+  it('卡片页的计数药丸不收缩、不换行', () => {
+    expect(cardList).toMatch(/<span className="dsh-chip shrink-0 whitespace-nowrap">共 \{cards.length\} 张<\/span>/);
   });
 });
