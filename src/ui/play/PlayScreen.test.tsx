@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import PlayScreen from './PlayScreen';
 import { db } from '../../core/storage/db';
-import { createMockAdapter, mockReplyFor } from '../../core/providers/mock';
+import { createMockAdapter, mockReplyFor } from '../../test/mockAdapter';
 import { setAdapter, useSession } from '../../state/useSession';
 import type { ProviderAdapter, StreamEvent } from '../../core/providers/types';
 import { useComposer } from '../../state/useComposer';
@@ -159,7 +159,7 @@ describe('游玩页', () => {
 
     // 顶栏不再塞上下文文字（以前会被挤到「文字被吞」）
     expect(screen.queryByTestId('context-hud')).toBeNull();
-    expect(screen.getByText('mock 模拟模型')).toBeTruthy();
+    expect(screen.getByText('尚未选择模型')).toBeTruthy();
 
     // 图标按钮在输入框和发送键中间
     await waitFor(() => expect(screen.getByTestId('context-button')).toBeTruthy());

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useSession, type ContextPreview } from '../../state/useSession';
+import { NO_MODEL_LABEL, useSession, type ContextPreview } from '../../state/useSession';
 import { useSettingFlag } from '../../state/useSetting';
 import { useData } from '../../state/useData';
 import { useNav } from '../../state/useNav';
@@ -200,7 +200,8 @@ export default function PlayScreen() {
           <div className="min-w-0 flex-1">
             <div className="truncate text-[15px] font-semibold text-slate-800">{cardName || '加载中…'}</div>
             <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
-              <span className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[#34c759]" />
+              <span aria-hidden="true" className={'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
+                (modelLabel === NO_MODEL_LABEL ? 'bg-slate-400' : 'bg-[#34c759]')} />
               <span className="truncate">{modelLabel}</span>
             </div>
           </div>

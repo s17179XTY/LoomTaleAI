@@ -1,4 +1,4 @@
-import type { ChatRequest, ProviderAdapter, ProviderConfig, StreamEvent } from './types';
+import type { ChatRequest, ProviderAdapter, ProviderConfig, StreamEvent } from '../core/providers/types';
 
 export interface MockOptions { chunkSize?: number; delayMs?: number; }
 

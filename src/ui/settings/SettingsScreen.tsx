@@ -260,13 +260,13 @@ export default function SettingsScreen() {
     setPresetModel('');
     const wasEditing = Boolean(editingPresetId);
     setEditingPresetId(null);
-    // 還沒有任何「使用中」的模型（等於正在用 mock）→ 保存後直接切過去，不必再手動點一次
+    // 還沒有任何「使用中」的模型 → 保存後直接設為當前，不必再手動點一次
     const autoSwitched = !wasEditing && (await getActive()) === null;
     if (autoSwitched) await setActive(presetProvider, presetId);
     await refresh();
     await refreshModelLabel();
     if (wasEditing) showToast('模型配置已更新');
-    else showToast(autoSwitched ? '模型配置已保存，并已从 mock 切换到它' : '模型配置已保存');
+    else showToast(autoSwitched ? '模型配置已保存，并设为当前模型' : '模型配置已保存');
   };
 
   /** 编辑已有模型配置：把型号、参数与能力勾选载回表单 */
@@ -426,7 +426,8 @@ export default function SettingsScreen() {
                     onClick={() => { setForm({ id: p.id, label: p.label, protocol: p.protocol, baseUrl: p.baseUrl, apiKey: p.apiKey, headers: JSON.stringify(p.extraHeaders ?? {}, null, 2) }); setTestMsg(null); }}>
                     编辑
                   </button>
-                  <button type="button" className="text-red-500" onClick={() => void deleteProvider(p.id).then(refresh)}>删除</button>
+                  <button type="button" className="text-red-500"
+                    onClick={() => void deleteProvider(p.id).then(async () => { await refresh(); await refreshModelLabel(); })}>删除</button>
                 </div>
               </div>
             </div>
@@ -490,18 +491,11 @@ export default function SettingsScreen() {
                   <button type="button" className="text-slate-500"
                     onClick={() => openPresetEditor(m)}>编辑</button>
                   <button type="button" className="text-red-500"
-                    onClick={() => void deletePreset(m.id).then(refresh)}>删除</button>
+                    onClick={() => void deletePreset(m.id).then(async () => { await refresh(); await refreshModelLabel(); })}>删除</button>
                 </div>
               </div>
             );
           })}
-
-          {activeProviderId && (
-            <button type="button" className="dsh-btn-ghost w-full py-2.5 text-[12px]"
-              onClick={() => void setActive(null, null).then(refresh)}>
-              改回使用 mock 模拟模型
-            </button>
-          )}
 
           {presetOpen && (
             <div className="dsh-card mt-2 space-y-2.5 p-3.5">

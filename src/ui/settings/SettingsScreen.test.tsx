@@ -63,7 +63,7 @@ describe('设置页', () => {
   it('还没有「使用中」的模型时，保存模型配置会自动切换到它（不用再手动点一次）', async () => {
     render(<SettingsScreen />);
     await waitFor(() => expect(screen.getByText('模型接入')).toBeTruthy());
-    expect(await getActive()).toBeNull(); // 一开始就是 mock
+    expect(await getActive()).toBeNull(); // 初始未选择模型
 
     fireEvent.click(screen.getByText('+ 添加服务商'));
     fireEvent.change(screen.getByPlaceholderText('服务商名称'), { target: { value: '我的中转' } });

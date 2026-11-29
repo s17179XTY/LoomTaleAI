@@ -1,5 +1,6 @@
 // 這一輪新功能的真實瀏覽器驗收：上下文 HUD、摘要、MOD 入口、圖示按鈕、對話列表圖示、console 零警告
 // 用法：node scripts/cdp-ui-check2.mjs <debugPort> <url>
+import { installTestModel } from './cdp-test-model.mjs';
 const PORT = process.argv[2] ?? '9352';
 const APP = process.argv[3] ?? 'http://127.0.0.1:5173/';
 const { writeFileSync } = await import('node:fs');
@@ -65,6 +66,7 @@ await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, devi
 await send('Page.navigate', { url: APP });
 await sleep(3000);
 logs.length = 0;
+await installTestModel({ ws, send, evaluate });
 
 const report = {};
 
@@ -367,4 +369,5 @@ report.pass =
   logs.length === 0;
 
 console.log(JSON.stringify(report, null, 1));
+process.exitCode = report.pass ? 0 : 1;
 ws.close();

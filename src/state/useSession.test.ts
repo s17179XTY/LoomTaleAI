@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { waitFor } from '@testing-library/react';
 import { db, DEFAULT_DB_NAME, switchDatabase } from '../core/storage/db';
-import { createMockAdapter } from '../core/providers/mock';
+import { createMockAdapter } from '../test/mockAdapter';
 import { setAdapter, useSession } from './useSession';
 import { addSummary, listSummaries } from '../core/storage/memoryStore';
 import { SETTING_CONTEXT_LIMIT, SETTING_CONTEXT_MODE } from '../core/storage/types';
@@ -57,6 +57,16 @@ describe('会话 store', () => {
     const presetId = await savePreset({ providerId, model: 'test-model', capabilities: { imageInput } });
     await setActive(providerId, presetId);
   }
+
+  it('没有配置模型时，提示设置并保留草稿，不保存模拟回复', async () => {
+    setAdapter(null);
+    await useSession.getState().init();
+    await useSession.getState().send('请保存这份未发送的草稿');
+    expect(useSession.getState().modelLabel).toBe('尚未选择模型');
+    expect(useSession.getState().error).toContain('请到设置');
+    expect(useSession.getState().restoreInput).toBe('请保存这份未发送的草稿');
+    expect(await db.messages.count()).toBe(0);
+  });
 
   it('旧快照里的互动页设定不独立注入；第一条用户消息只随历史窗口出现', async () => {
     const setup = '【初始信息设定】本轮独有设定';

@@ -16,8 +16,7 @@ import { estimateTokens } from '../core/assembler/budget';
 import { buildExchanges, computeWindow, coveredMessageIds, type Exchange } from '../core/assembler/window';
 import { planSummaryGroups } from '../core/assembler/summaryPlan';
 import { skeletonSummary, summarizePairs, type SummaryPart } from '../core/assembler/summarize';
-import { createMockAdapter, mockReplyFor } from '../core/providers/mock';
-import { IMAGE_INPUT_UNSUPPORTED, isAbortError, type ChatImagePart, type ChatMessage, type ProviderAdapter } from '../core/providers/types';
+import { IMAGE_INPUT_UNSUPPORTED, isAbortError, type ChatImagePart, type ChatMessage, type ProviderAdapter, type ProviderConfig } from '../core/providers/types';
 import { ensureSeedCard, listCards, loadCardPackage, worldbookOf } from '../core/storage/cardRepo';
 import { findText } from '../core/cards/package';
 import { getActive } from '../core/storage/providerRepo';
@@ -33,7 +32,8 @@ import { adapterFor } from '../core/providers/registry';
 import type { CardPackage } from '../core/cards/package';
 import type { AssembledRequest, EntrySource, ModItem, SummaryItem } from '../core/assembler/types';
 
-const MOCK_CFG = { id: 'mock', baseUrl: '', apiKey: '', extraHeaders: {} };
+export const NO_MODEL_LABEL = '尚未选择模型';
+const NO_MODEL_ERROR = '尚未选择模型。请到设置添加服务商并选择一个模型，草稿已保留。';
 // 留出信封与 AES-GCM/base64 开销，避免单条摘要超过云端 256 KiB 密文上限。
 const SUMMARY_MAX_SYNC_BYTES = 160 * 1024;
 const MAX_REQUEST_IMAGE_BYTES = 16 * 1024 * 1024;
@@ -86,10 +86,12 @@ interface RevertInput {
   images: readonly ChatImage[];
 }
 
-let adapter: ProviderAdapter | null = null;
+// 只允许 Vitest 注入测试夹具；应用没有内置或备用模拟模型。
+let injectedAdapter: ProviderAdapter | null = null;
 export function setAdapter(a: ProviderAdapter | null): void {
-  adapter = a;
+  if (import.meta.env.MODE === 'test') injectedAdapter = a;
 }
+const testAdapter = () => import.meta.env.MODE === 'test' ? injectedAdapter : null;
 
 /** 目前這輪生成的取消把手。使用者按「停止」就是 abort 它。 */
 let currentAbort: AbortController | null = null;
@@ -595,10 +597,11 @@ export const useSession = create<SessionState>((set, get) => {
   const streamReply = async (input: {
     chatId: string;
     parentId: string;
-    userText: string;
     messages: ChatMessage[];
     card: CardPackage;
     active: Awaited<ReturnType<typeof getActive>>;
+    streamer: ProviderAdapter;
+    cfg: ProviderConfig;
     /**
      * 由呼叫端**同步**建立並交進來。
      * 不能在這裡才 new：從 `set({streaming:true})` 到真正開始串流之間還有一串 await
@@ -614,21 +617,8 @@ export const useSession = create<SessionState>((set, get) => {
     revertOnEmptyStop?: RevertInput;
     restoreLeafOnEmpty?: string | null;
   }): Promise<void> => {
-    const { chatId, parentId, userText, messages, card, active, controller } = input;
-
-    const streamer = active
-      ? adapterFor(active.provider.protocol)
-      // mock 也給一點延遲：一次全部蹦出來看不出「正在吐字」，等待提示也無從驗證
-      : adapter ?? createMockAdapter(mockReplyFor(userText, card.json.name), { delayMs: 24 });
-    const cfg = active
-      ? {
-          id: active.provider.id,
-          baseUrl: active.provider.baseUrl,
-          apiKey: active.provider.apiKey,
-          extraHeaders: active.provider.extraHeaders,
-        }
-      : MOCK_CFG;
-    const modelName = active ? active.preset.model : 'mock';
+    const { chatId, parentId, messages, card, active, controller, streamer, cfg } = input;
+    const modelName = active?.preset.model ?? 'test-fixture';
     const params = active ? active.preset.params : DEFAULT_PARAMS;
     const capabilities = active ? active.preset.capabilities : DEFAULT_CAPABILITY;
 
@@ -767,13 +757,13 @@ export const useSession = create<SessionState>((set, get) => {
     const settings = await readContextSettings();
     const active = await getActive();
     const configRow = await db.configs.where('scope').equals('global').first();
-    const summaryStreamer = active ? adapterFor(active.provider.protocol) : adapter;
-    const summaryCfg = active
+    const streamer = active ? adapterFor(active.provider.protocol) : testAdapter();
+    const cfg = active
       ? {
           id: active.provider.id, baseUrl: active.provider.baseUrl,
           apiKey: active.provider.apiKey, extraHeaders: active.provider.extraHeaders,
         }
-      : MOCK_CFG;
+      : { id: 'test-fixture', baseUrl: '', apiKey: '', extraHeaders: {} };
 
     const stopBeforeReply = async (error: string | null) => {
       if (currentAbort === controller) currentAbort = null;
@@ -796,6 +786,10 @@ export const useSession = create<SessionState>((set, get) => {
       await stopBeforeReply(null);
       return;
     }
+    if (!streamer) {
+      await stopBeforeReply(NO_MODEL_ERROR);
+      return;
+    }
 
     // 先量一次现在的占用：决定要不要按阈值主动压（① 掉出窗口 ② 达到 triggerPercent，两者取先到者）
     const build = () => buildAssembly(chatId, card, before, userText, input.userImageAssetIds, configRow, settings, active);
@@ -812,9 +806,9 @@ export const useSession = create<SessionState>((set, get) => {
       chatId,
       path: before,
       settings,
-      streamer: summaryStreamer,
-      cfg: summaryCfg,
-      model: active?.preset.model ?? 'mock',
+      streamer,
+      cfg,
+      model: active?.preset.model ?? 'test-fixture',
       signal: controller.signal,
       pre,
     });
@@ -838,10 +832,11 @@ export const useSession = create<SessionState>((set, get) => {
     await streamReply({
       chatId,
       parentId,
-      userText,
       messages,
       card,
       active,
+      streamer,
+      cfg,
       controller,
       revertOnEmptyStop: input.revertOnEmptyStop,
       restoreLeafOnEmpty: input.restoreLeafOnEmpty,
@@ -853,7 +848,7 @@ export const useSession = create<SessionState>((set, get) => {
     cardId: null,
     cardName: '',
     card: null,
-    modelLabel: 'mock 模拟模型',
+    modelLabel: NO_MODEL_LABEL,
     thinkingLevels: [],
     thinkingLevel: null,
     regexRules: [],
@@ -902,7 +897,7 @@ export const useSession = create<SessionState>((set, get) => {
       memoryCount: 0,
       cardUiHtml: null,
       regexRules: [],
-      modelLabel: 'mock 模拟模型',
+      modelLabel: NO_MODEL_LABEL,
       thinkingLevels: [],
       thinkingLevel: null,
       });
@@ -975,7 +970,7 @@ export const useSession = create<SessionState>((set, get) => {
         ready: true,
         cardId,
         card,
-        modelLabel: activePreset ? activePreset.provider.label + ' · ' + activePreset.preset.model : 'mock 模拟模型',
+        modelLabel: activePreset ? activePreset.provider.label + ' · ' + activePreset.preset.model : NO_MODEL_LABEL,
         thinkingLevels,
         thinkingLevel,
         cardName: card.json.name,
@@ -1028,7 +1023,7 @@ export const useSession = create<SessionState>((set, get) => {
       const chatId = get().chatId;
       const chat = chatId ? await db.chats.get(chatId).catch(() => undefined) : undefined;
       set({
-        modelLabel: active ? active.provider.label + ' · ' + active.preset.model : 'mock 模拟模型',
+        modelLabel: active ? active.provider.label + ' · ' + active.preset.model : NO_MODEL_LABEL,
         thinkingLevels: availableThinkingLevels(cfg),
         thinkingLevel: resolveThinkingLevel(cfg, readChatThinkingValue(chat?.vars)),
       });
@@ -1141,7 +1136,12 @@ export const useSession = create<SessionState>((set, get) => {
       let inserted = false;
       try {
         validateChatImages(images);
-        if (images.length && !(await getActive())?.preset.capabilities.imageInput) {
+        const active = await getActive();
+        if (!active && !testAdapter()) {
+          set({ streaming: false, error: NO_MODEL_ERROR, ...restore });
+          return;
+        }
+        if (images.length && !active?.preset.capabilities.imageInput) {
           set({ streaming: false, error: IMAGE_INPUT_UNSUPPORTED, ...restore });
           return;
         }

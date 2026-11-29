@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { createMockAdapter } from './mock';
-import { MOCK_CAPABILITY } from './types';
+import { createMockAdapter } from './mockAdapter';
+import { DEFAULT_CAPABILITY } from '../core/storage/types';
 
 describe('mock 适配器', () => {
   it('把脚本按片流式吐出并给出 done', async () => {
@@ -15,7 +15,7 @@ describe('mock 适配器', () => {
         temperature: 1, topP: 1, presencePenalty: 0, frequencyPenalty: 0,
         maxTokens: 100, contextLength: 1000, thinkingBudget: 0,
       },
-      capabilities: MOCK_CAPABILITY,
+      capabilities: DEFAULT_CAPABILITY,
     })) {
       if (ev.type === 'text') text += ev.delta;
       if (ev.type === 'done') done = true;

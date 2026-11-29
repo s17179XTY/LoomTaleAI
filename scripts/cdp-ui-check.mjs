@@ -1,5 +1,6 @@
 // 真實瀏覽器驗收：字級即時生效、輸入框下方不留空位、停止生成、等待提示、滾動可控、記憶區塊顯示、DOM 合法
 // 用法：node shots/cdp-ui-check.mjs <debugPort> <url>
+import { installTestModel } from './cdp-test-model.mjs';
 const PORT = process.argv[2] ?? '9351';
 const APP = process.argv[3] ?? 'http://127.0.0.1:5173/';
 const { writeFileSync } = await import('node:fs');
@@ -77,6 +78,7 @@ await send('Page.navigate', { url: APP });
 await sleep(3000);
 // Runtime.enable 會回放這個 target 之前的 console 訊息，導覽後先清空才不會誤判
 logs.length = 0;
+await installTestModel({ ws, send, evaluate });
 
 const report = {};
 
@@ -265,4 +267,5 @@ report.pass =
   logs.length === 0;
 
 console.log(JSON.stringify(report, null, 1));
+process.exitCode = report.pass ? 0 : 1;
 ws.close();
