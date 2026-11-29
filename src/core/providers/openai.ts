@@ -7,7 +7,13 @@ export function buildOpenAIBody(cfg: ProviderConfig, req: ChatRequest): Record<s
   const { params, capabilities } = req;
   const body: Record<string, unknown> = {
     model: req.model,
-    messages: req.messages,
+    messages: req.messages.map(({ images, ...m }) => images?.length ? {
+      ...m,
+      content: [
+        ...(m.content ? [{ type: 'text', text: m.content }] : []),
+        ...images.map(({ mime, base64 }) => ({ type: 'image_url', image_url: { url: `data:${mime};base64,${base64}` } })),
+      ],
+    } : m),
     stream: true,
   };
   if (capabilities.temperature) body.temperature = params.temperature;

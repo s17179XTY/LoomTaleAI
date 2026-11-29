@@ -351,7 +351,7 @@ export default function SettingsScreen() {
     resetSyncMemory();
     resetSettingCache();
     useSession.getState().reset();
-    useComposer.setState({ texts: {} });
+    useComposer.setState({ texts: {}, images: {} });
     useSync.getState().refresh();
     useData.getState().bump('cleared');
 
@@ -627,6 +627,11 @@ export default function SettingsScreen() {
                     {key} 支持
                   </label>
                 ))}
+                <label className="flex items-center gap-1">
+                  <input type="checkbox" checked={Boolean(capabilities.imageInput)}
+                    onChange={(e) => setCapabilities({ ...capabilities, imageInput: e.target.checked })} />
+                  支持图片输入
+                </label>
               </div>
 
               <div className="flex gap-2">

@@ -34,6 +34,8 @@ export interface MessageRecord {
   id: string; chatId: string; parentId: string | null; role: 'user' | 'assistant';
   raw: string; status: MessageStatus; tokensIn: number; tokensOut: number;
   model: string; createdAt: number;
+  /** 聊天图片的二进位本体在 assets，消息和原文只保存引用。 */
+  imageAssetIds?: string[];
 }
 export interface MemoryRecord {
   id: string; chatId: string; tier: MemoryTier; text: string; dateLabel: string;
@@ -76,6 +78,8 @@ export interface ProviderRecord {
 export interface ModelCapability {
   temperature: boolean; topP: boolean; presencePenalty: boolean; frequencyPenalty: boolean;
   maxTokens: boolean; contextLength: number; thinkingBudget: boolean; prefill: boolean; systemRole: boolean;
+  /** 由使用者在模型预设中声明；缺省时不能假定兼容服务支持图片。 */
+  imageInput?: boolean;
 }
 export interface ModelParams {
   temperature: number; topP: number; presencePenalty: number; frequencyPenalty: number;

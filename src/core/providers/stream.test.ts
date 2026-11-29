@@ -20,6 +20,28 @@ const collect = async (events: AsyncGenerator<StreamEvent>) => {
 };
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+it('Anthropic 保留历史与仅图片的本轮输入，且将后置词放进本轮文字块', async () => {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => response('data: {"type":"message_stop"}\n\n'));
+  vi.stubGlobal('fetch', fetcher);
+  const image = { mime: 'image/png' as const, base64: 'iVBORw0KGgo=' };
+  const part = { type: 'image', source: { type: 'base64', media_type: image.mime, data: image.base64 } };
+  await collect(anthropicAdapter.streamChat(cfg, {
+    ...request, capabilities: { ...request.capabilities, imageInput: true },
+    messages: [
+      { role: 'user', content: '历史', images: [image] },
+      { role: 'assistant', content: '回复' },
+      { role: 'system', content: '后置词', position: 'post' },
+      { role: 'user', content: '', images: [image], position: 'post' },
+    ],
+  }));
+  const body = JSON.parse(fetcher.mock.calls[0][1].body as string);
+  expect(body.messages).toEqual([
+    { role: 'user', content: [{ type: 'text', text: '历史' }, part] },
+    { role: 'assistant', content: '回复' },
+    { role: 'user', content: [{ type: 'text', text: '后置词' }, part] },
+  ]);
+});
+
 describe.each([
   { name: 'OpenAI', adapter: openAIAdapter, delta: 'data: {"choices":[{"delta":{"content":"回复"}}]}\n\n', reasoning: 'data: {"choices":[{"delta":{"reasoning_content":"思考"}}]}\n\n', end: 'data: [DONE]\n\n' },
   { name: 'Anthropic', adapter: anthropicAdapter, delta: 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"回复"}}\n\n', reasoning: 'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"思考"}}\n\n', end: 'event: message_stop\ndata: {"type":"message_stop"}\n\n' },

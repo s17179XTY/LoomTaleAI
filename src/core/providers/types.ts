@@ -1,10 +1,19 @@
 import type { ModelCapability, ModelParams } from '../storage/types';
+import type { AllowedImageMime } from '../storage/image';
+
+export interface ChatImagePart {
+  mime: AllowedImageMime;
+  base64: string;
+}
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  images?: ChatImagePart[];
   position?: 'pre' | 'system' | 'before-history' | 'history' | 'after-history' | 'post';
 }
+
+export const IMAGE_INPUT_UNSUPPORTED = '当前模型不支持图片输入（本轮或上下文中含图片）。请切换支持图片的模型；若模型支持，请在模型设置中开启「图片输入」。';
 export interface ProviderConfig {
   id: string; baseUrl: string; apiKey: string; extraHeaders: Record<string, string>;
 }

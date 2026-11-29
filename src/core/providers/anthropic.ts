@@ -1,5 +1,5 @@
 import { parseSSE } from './sse';
-import { type ChatRequest, type ProviderAdapter, type ProviderConfig, type StreamEvent } from './types';
+import { type ChatImagePart, type ChatMessage, type ChatRequest, type ProviderAdapter, type ProviderConfig, type StreamEvent } from './types';
 import { streamWithRetry } from './stream';
 import type { ModelCapability } from '../storage/types';
 
@@ -8,10 +8,23 @@ export const ANTHROPIC_CAPABILITY: ModelCapability = {
   maxTokens: true, contextLength: 200000, thinkingBudget: true, prefill: true, systemRole: true,
 };
 
+type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image'; source: { type: 'base64'; media_type: ChatImagePart['mime']; data: string } };
+type AnthropicMessage = { role: 'user' | 'assistant'; content: string | ContentPart[] };
+
+function contentParts(m: ChatMessage): AnthropicMessage['content'] {
+  if (!m.images?.length) return m.content;
+  return [
+    ...(m.content ? [{ type: 'text' as const, text: m.content }] : []),
+    ...m.images.map(({ mime, base64 }) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: mime, data: base64 } })),
+  ];
+}
+
 export interface AnthropicPayload {
   model: string;
   system?: string;
-  messages: { role: 'user' | 'assistant'; content: string }[];
+  messages: AnthropicMessage[];
   max_tokens: number;
   stream: boolean;
   temperature?: number;
@@ -27,7 +40,7 @@ export function toAnthropicPayload(req: ChatRequest): AnthropicPayload {
   const { params, capabilities } = req;
   const sys: string[] = [];
   const tailInstructions: string[] = [];
-  const messages: { role: 'user' | 'assistant'; content: string }[] = [];
+  const messages: AnthropicMessage[] = [];
 
   const ordered = [...req.messages].sort(
     (a, b) => (POSITION_RANK[a.position ?? 'history'] ?? 3) - (POSITION_RANK[b.position ?? 'history'] ?? 3),
@@ -36,9 +49,9 @@ export function toAnthropicPayload(req: ChatRequest): AnthropicPayload {
   for (const m of ordered) {
     const pos = m.position ?? 'history';
     if (pos === 'history' && (m.role === 'user' || m.role === 'assistant')) {
-      messages.push({ role: m.role, content: m.content });
+      messages.push({ role: m.role, content: contentParts(m) });
     } else if (pos === 'post' && m.role === 'user') {
-      messages.push({ role: 'user', content: m.content });
+      messages.push({ role: 'user', content: contentParts(m) });
     } else if (pos === 'post') {
       tailInstructions.push(m.content);
     } else {
@@ -57,7 +70,11 @@ export function toAnthropicPayload(req: ChatRequest): AnthropicPayload {
       }
     }
     if (lastUser >= 0) {
-      messages[lastUser] = { role: 'user', content: block + '\n\n' + messages[lastUser].content };
+      const { content } = messages[lastUser];
+      messages[lastUser] = {
+        role: 'user',
+        content: typeof content === 'string' ? block + '\n\n' + content : [{ type: 'text', text: block }, ...content],
+      };
     } else {
       messages.push({ role: 'user', content: block });
     }

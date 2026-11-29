@@ -1,5 +1,8 @@
 const HAN = /[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF]/;
 
+// 粗估，真正的图片 token 由服务商按模型与尺寸计费。
+export const ESTIMATED_TOKENS_PER_IMAGE = 1024;
+
 export function estimateTokens(text: string): number {
   let han = 0;
   let other = 0;

@@ -1,4 +1,5 @@
 import type { DshDB } from '../storage/db';
+import { CHAT_IMAGE_ASSET_PREFIX } from '../storage/chatImages';
 import { decryptEnvelope, encryptEnvelope, type Envelope } from './envelope';
 import { keyOf, mergeRemoteRow, SYNC_TABLES, sanitizeForSync, type SyncKind } from './kinds';
 import { clearOutbox, setApplyingRemote, takeOutbox, type OutboxEntry } from './outbox';
@@ -187,6 +188,9 @@ export async function applyRemoteRecord(
       } else {
         await table.delete(record.id);
       }
+      if (kind === 'assetMeta' && record.id.startsWith(CHAT_IMAGE_ASSET_PREFIX)) {
+        await ctx.db.blobState.delete('chat-image:' + record.id);
+      }
       // 墓碑也要清掉版本紀錄，否則之後重建同一筆會被當成舊版本
       await ctx.db.syncRev.delete([kind, record.id]);
     } finally {
@@ -220,6 +224,16 @@ export async function applyRemoteRecord(
   }
 
   if (record.blobRef) {
+    if (kind === 'assetMeta' && record.id.startsWith(CHAT_IMAGE_ASSET_PREFIX)) {
+      // 同一张图可以出现在多条消息里。共用云端密文，但每条素材引用必须各自下载/落库。
+      if (!(row.bytes instanceof ArrayBuffer && row.bytes.byteLength)) {
+        await ctx.db.blobState.put({
+          blobId: 'chat-image:' + record.id, remoteBlobId: record.blobRef,
+          kind: 'assetMeta', state: 'remote', refId: record.id, size: record.size ?? 0,
+        });
+      }
+      return 'applied';
+    }
     const existing = await ctx.db.blobState.get(record.blobRef);
     const fileKey = (envelope.data as { __fileKey?: string }).__fileKey;
     await ctx.db.blobState.put({
@@ -293,7 +307,7 @@ export async function fetchRemoteBlobs(ctx: EngineContext): Promise<{
       pending += 1;
       continue;
     }
-    const outcome = await ensureBlobLocal(ctx, state.kind, state.refId);
+    const outcome = await ensureBlobLocal(ctx, state.kind, state.refId, state);
     if (outcome === 'fetched' || outcome === 'have') fetched += 1;
     else if (outcome === 'broken') broken += 1;
     else pending += 1;

@@ -17,21 +17,19 @@ const base: AssembleInput = {
     { id: 'h2', role: 'user', content: '第二轮' },
   ],
   userInput: '玩家输入',
-  setup: '初始设定',
   macros: { user: '我', char: '苏小染', persona: '设定', date: '2026-10-13', time: '14:00', weekday: '周二' },
   limits: { contextLength: 100000, maxTokens: 1000, reserve: 512, worldbookTokenBudget: 2000 },
 };
 
 describe('装配内核', () => {
-  it('顺序：卡片提示词 → MOD → 卡片前缀词 → 全局前缀词 → 全局提示词 → 设定 → 历史 → 后置词 → 输入', () => {
+  it('顺序：卡片提示词 → MOD → 卡片前缀词 → 全局前缀词 → 全局提示词 → 历史 → 后置词 → 输入', () => {
     const r = assemble({ ...base, mods: [{ id: 'm1', name: 'a', content: 'MOD内容', order: 0 }] });
     const texts = r.entries.map((e) => e.content);
     expect(texts.indexOf('系统提示词')).toBeLessThan(texts.indexOf('MOD内容'));
     expect(texts.indexOf('MOD内容')).toBeLessThan(texts.indexOf('前置词内容'));
     expect(texts.indexOf('前置词内容')).toBeLessThan(texts.indexOf('全局前置词'));
     expect(texts.indexOf('全局前置词')).toBeLessThan(texts.indexOf('全局提示词'));
-    expect(texts.indexOf('全局提示词')).toBeLessThan(texts.indexOf('初始设定'));
-    expect(texts.indexOf('初始设定')).toBeLessThan(texts.indexOf('第一轮'));
+    expect(texts.indexOf('全局提示词')).toBeLessThan(texts.indexOf('第一轮'));
     expect(texts.indexOf('第一轮')).toBeLessThan(texts.indexOf('全局后置词'));
     expect(texts.indexOf('全局后置词')).toBeLessThan(texts.indexOf('后置词内容'));
     expect(texts.indexOf('后置词内容')).toBeLessThan(texts.indexOf('玩家输入'));

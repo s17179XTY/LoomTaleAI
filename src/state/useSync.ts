@@ -208,7 +208,7 @@ async function stopActiveGeneration(): Promise<void> {
  */
 function resetUiForAccountSwitch(): void {
   useSession.getState().reset();
-  useComposer.setState({ texts: {} });
+  useComposer.setState({ texts: {}, images: {} });
 }
 
 /** 測試用：模擬「頁面重新載入」——模組記憶體裡的 DEK 與 deviceId 都會消失 */

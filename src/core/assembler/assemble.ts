@@ -1,4 +1,4 @@
-import { estimateTokens } from './budget';
+import { estimateTokens, ESTIMATED_TOKENS_PER_IMAGE } from './budget';
 import { applyMacros } from './macros';
 import { scanWorldbook } from './worldbook';
 import type { AssembledRequest, AssembleInput, PromptEntry } from './types';
@@ -21,21 +21,23 @@ export function assemble(input: AssembleInput): AssembledRequest {
     priority = 0,
     mutable = false,
     sourceMessageId?: string,
+    imageAssetIds?: string[],
   ) => {
     const trimmed = content.trim();
-    if (!trimmed) return;
+    if (!trimmed && !imageAssetIds?.length) return;
     seq += 1;
     entries.push({
       id: 'e' + seq, source, position, content: trimmed, role, priority, mutable, sourceMessageId,
-      tokens: estimateTokens(trimmed),
+      tokens: (trimmed ? estimateTokens(trimmed) : 0) + ESTIMATED_TOKENS_PER_IMAGE * (imageAssetIds?.length ?? 0),
+      ...(imageAssetIds?.length ? { imageAssetIds } : {}),
     });
   };
 
   /*
    * 注入顺序（使用者 2026-10-15 定稿）：
    *   1 卡片提示词 → 2 MOD → 3 卡片前缀词 → 4 全局前缀词 → 5 全局提示词
-   *   → 6 互动页【初始信息设定】→ 7 世界书 → 8 更早的对话摘要 → 9 历史消息
-   *   → 10 全局后置词 → 11 卡片后置词 → 12 本轮输入
+   *   → 6 世界书 → 7 更早的对话摘要 → 8 历史消息
+   *   → 9 全局后置词 → 10 卡片后置词 → 11 本轮输入
    *
    * 不再注入：卡片**简介**（只是列表上的介绍）、**主人公设定**、**前情提要**
    * （后两者由互动页产出的【初始信息设定】取代；JSON 字段保留，导入的卡不会坏）。
@@ -48,7 +50,6 @@ export function assemble(input: AssembleInput): AssembledRequest {
   push('card-pre', 'system', applyMacros(card.pre, input.macros), 'system', 30);
   push('config-pre', 'system', applyMacros(config.prePrompt, input.macros), 'system', 40);
   push('config-prompt', 'system', applyMacros(config.prompt, input.macros), 'system', 50);
-  push('chat-setup', 'system', input.setup ?? '', 'system', 60);
 
   const wb = scanWorldbook(
     input.worldbook,
@@ -76,13 +77,13 @@ export function assemble(input: AssembleInput): AssembledRequest {
   }
 
   input.history.forEach((m, i) => {
-    push('history', 'history', applyMacros(m.content, input.macros), m.role, i, true, m.id);
+    push('history', 'history', applyMacros(m.content, input.macros), m.role, i, true, m.id, m.imageAssetIds);
   });
 
   // 后置词：全局在前、卡片在后（使用者指定）
   push('config-post', 'post', applyMacros(config.postPrompt, input.macros), 'system', 10);
   push('card-post', 'post', applyMacros(card.post, input.macros), 'system', 20);
-  push('user', 'post', input.userInput, 'user', 30);
+  push('user', 'post', input.userInput, 'user', 30, false, undefined, input.userImageAssetIds);
 
   entries.sort((a, b) =>
     POSITION_RANK[a.position] - POSITION_RANK[b.position] || a.priority - b.priority);

@@ -80,12 +80,13 @@ export async function compressImage(
   bytes: Uint8Array,
   mime: AllowedImageMime,
   maxEdge: number,
+  forceCanvas = false,
 ): Promise<CompressedImage> {
   const { width, height } = await maxEdgeOf(bytes, mime);
   if (width > IMAGE_MAX_EDGE || height > IMAGE_MAX_EDGE) {
     throw new Error(`图片尺寸太大（${width}×${height}），最长边请压到 ${IMAGE_MAX_EDGE} 以内`);
   }
-  if (typeof document === 'undefined' || width <= maxEdge && height <= maxEdge === false) {
+  if (typeof document === 'undefined' || (!forceCanvas && width <= maxEdge && height <= maxEdge === false)) {
     return { bytes, mime, width, height };
   }
   const scale = Math.min(1, maxEdge / Math.max(width, height));

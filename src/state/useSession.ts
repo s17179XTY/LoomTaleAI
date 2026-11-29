@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { db, newId } from '../core/storage/db';
+import { CHAT_IMAGE_ASSET_PREFIX, deleteChatMessages, validateChatImages, type ChatImage } from '../core/storage/chatImages';
+import { sniffImageMime } from '../core/storage/image';
 import type { ConfigRecord, MemoryOrigin, MemoryRecord, MessageRecord, ThinkingLevel } from '../core/storage/types';
 import {
   DEFAULT_CAPABILITY, DEFAULT_CONTEXT_LIMIT, DEFAULT_CONTEXT_MODE, DEFAULT_PARAMS,
@@ -15,7 +17,7 @@ import { buildExchanges, computeWindow, coveredMessageIds, type Exchange } from 
 import { planSummaryGroups } from '../core/assembler/summaryPlan';
 import { skeletonSummary, summarizePairs, type SummaryPart } from '../core/assembler/summarize';
 import { createMockAdapter, mockReplyFor } from '../core/providers/mock';
-import { isAbortError, type ProviderAdapter } from '../core/providers/types';
+import { IMAGE_INPUT_UNSUPPORTED, isAbortError, type ChatImagePart, type ChatMessage, type ProviderAdapter } from '../core/providers/types';
 import { ensureSeedCard, listCards, loadCardPackage, worldbookOf } from '../core/storage/cardRepo';
 import { findText } from '../core/cards/package';
 import { getActive } from '../core/storage/providerRepo';
@@ -34,6 +36,55 @@ import type { AssembledRequest, EntrySource, ModItem, SummaryItem } from '../cor
 const MOCK_CFG = { id: 'mock', baseUrl: '', apiKey: '', extraHeaders: {} };
 // 留出信封与 AES-GCM/base64 开销，避免单条摘要超过云端 256 KiB 密文上限。
 const SUMMARY_MAX_SYNC_BYTES = 160 * 1024;
+const MAX_REQUEST_IMAGE_BYTES = 16 * 1024 * 1024;
+
+function imageBase64(bytes: Uint8Array): string {
+  // 按 3 的倍数编码，避免大数组一次展开或在中间产生 base64 填充。
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += 0x6000) {
+    parts.push(btoa(String.fromCharCode(...bytes.subarray(i, i + 0x6000))));
+  }
+  return parts.join('');
+}
+
+async function resolvePromptMessages(assembled: AssembledRequest, signal: AbortSignal): Promise<ChatMessage[]> {
+  const target = db;
+  const cached = new Map<string, { image: ChatImagePart; size: number }>();
+  const messages: ChatMessage[] = [];
+  let bytesInRequest = 0;
+  for (const { role, content, position, imageAssetIds } of assembled.entries) {
+    const message: ChatMessage = { role, content, position };
+    if (imageAssetIds?.length) {
+      message.images = [];
+      for (const id of imageAssetIds) {
+        signal.throwIfAborted();
+        let loaded = cached.get(id);
+        if (!loaded) {
+          const row = await target.assets.get(id);
+          if (!row?.bytes?.byteLength) throw new Error('有聊天图片尚未下载或已丢失。请先同步图片，再重试。');
+          if (bytesInRequest + row.bytes.byteLength > MAX_REQUEST_IMAGE_BYTES) {
+            throw new Error('上下文中的图片总量过大。请减少本轮图片或缩小上下文窗口。');
+          }
+          const bytes = new Uint8Array(row.bytes);
+          const mime = sniffImageMime(bytes);
+          if (!mime || mime !== row.mime) throw new Error('有聊天图片损坏，未发送模型请求。');
+          loaded = { image: { mime, base64: imageBase64(bytes) }, size: bytes.byteLength };
+          cached.set(id, loaded);
+        }
+        bytesInRequest += loaded.size;
+        if (bytesInRequest > MAX_REQUEST_IMAGE_BYTES) throw new Error('上下文中的图片总量过大。请减少本轮图片或缩小上下文窗口。');
+        message.images.push(loaded.image);
+      }
+    }
+    messages.push(message);
+  }
+  return messages;
+}
+
+interface RevertInput {
+  message: MessageRecord;
+  images: readonly ChatImage[];
+}
 
 let adapter: ProviderAdapter | null = null;
 export function setAdapter(a: ProviderAdapter | null): void {
@@ -126,6 +177,7 @@ export interface SessionState {
   summarizing: boolean;
   /** 在第一个字之前按了停止：把使用者刚发的那句放回输入框，让他们改完再发 */
   restoreInput: string | null;
+  restoreImages: readonly ChatImage[];
   consumeRestoreInput: () => void;
   error: string | null;
   init: () => Promise<void>;
@@ -140,7 +192,7 @@ export interface SessionState {
   /** 上下文占用预览（HUD 用）：跑一次本地组装，不发请求 */
   preview: () => Promise<ContextPreview>;
   startFromUi: (cardId: string, prompt: string) => Promise<void>;
-  send: (text: string) => Promise<void>;
+  send: (text: string, images?: readonly ChatImage[]) => Promise<void>;
   /** 停止生成：保住已經吐出來的部分，不當成錯誤 */
   stop: () => void;
   branchTo: (messageId: string) => Promise<void>;
@@ -320,7 +372,7 @@ export const useSession = create<SessionState>((set, get) => {
 
     const existing = summariesForPath(await listSummaryCoverage(chatId), path);
     const plan = planSummaryGroups({
-      path: path.map((m) => ({ id: m.id, role: m.role, raw: m.raw })),
+      path: path.map((m) => ({ id: m.id, role: m.role, raw: m.raw, imageCount: m.imageAssetIds?.length })),
       windowIds: pre.summaryWindowIds,
       summaries: existing,
       totalTokens: pre.assembled.totalTokens,
@@ -439,9 +491,10 @@ export const useSession = create<SessionState>((set, get) => {
     card: CardPackage,
     path: MessageRecord[],
     userText: string,
-    setup: string,
+    userImageAssetIds: string[] | undefined,
     configRow: ConfigRecord | undefined,
     settings: ContextSettings,
+    active: Awaited<ReturnType<typeof getActive>>,
   ): Promise<AssemblyResult> => {
     const summaryRows = settings.summaryEnabled ? summariesForPath(await listSummaryCoverage(chatId), path) : [];
     const summaries = toSummaryItems(summaryRows);
@@ -460,7 +513,6 @@ export const useSession = create<SessionState>((set, get) => {
       if (!settings.summaryEnabled) historyMsgs = uncovered.filter((m) => inWindow.has(m.id));
     }
 
-    const active = await getActive();
     const mods = await listEnabledMods();
     const toPromptRules = promptRules(await loadRulesForChat(chatId, card));
     const limits = {
@@ -472,7 +524,7 @@ export const useSession = create<SessionState>((set, get) => {
     const historyOf = (msgs: MessageRecord[]) => msgs.map((m) => {
       let content = stripThink(m.raw);
       if (toPromptRules.length > 0) content = applyRegexRules(content, toPromptRules);
-      return { id: m.id, role: m.role, content };
+      return { id: m.id, role: m.role, content, imageAssetIds: m.imageAssetIds };
     });
     const assembleWith = (msgs: MessageRecord[]) => assemble({
       card: {
@@ -493,7 +545,7 @@ export const useSession = create<SessionState>((set, get) => {
       mods,
       history: historyOf(msgs),
       userInput: userText,
-      setup,
+      userImageAssetIds,
       macros: macroContext(card.json.name, card.json.persona.intro),
       limits,
     });
@@ -544,10 +596,9 @@ export const useSession = create<SessionState>((set, get) => {
     chatId: string;
     parentId: string;
     userText: string;
-    historyPath: MessageRecord[];
+    messages: ChatMessage[];
     card: CardPackage;
-    setup: string;
-    configRow: ConfigRecord | undefined;
+    active: Awaited<ReturnType<typeof getActive>>;
     /**
      * 由呼叫端**同步**建立並交進來。
      * 不能在這裡才 new：從 `set({streaming:true})` 到真正開始串流之間還有一串 await
@@ -560,15 +611,10 @@ export const useSession = create<SessionState>((set, get) => {
      * 为什么必须这样：否则会留下一条没人回复的使用者讯息，
      * 下一次发送就变成两条使用者讯息连着 —— 正好破掉「只能一对」的规则。
      */
-    revertOnEmptyStop?: { id: string; parentId: string | null; text: string };
+    revertOnEmptyStop?: RevertInput;
     restoreLeafOnEmpty?: string | null;
   }): Promise<void> => {
-    const { chatId, parentId, userText, historyPath, card, setup, configRow, controller } = input;
-    const settings = await readContextSettings();
-    const active = await getActive();
-
-    // 只把窗口内的消息送进提示词；窗口外的已经由 ensureSummaries 压成摘要（共用 buildAssembly，免得两处逻辑漂移）
-    const { assembled } = await buildAssembly(chatId, card, historyPath, userText, setup, configRow, settings);
+    const { chatId, parentId, userText, messages, card, active, controller } = input;
 
     const streamer = active
       ? adapterFor(active.provider.protocol)
@@ -612,7 +658,7 @@ export const useSession = create<SessionState>((set, get) => {
       }
       for await (const ev of streamer.streamChat(cfg, {
         model: modelName,
-        messages: assembled.entries.map((e) => ({ role: e.role, content: e.content, position: e.position })),
+        messages,
         params,
         thinkingLevel: resolveThinkingLevel(active?.preset.thinking, readChatThinkingValue(chatRow?.vars)) ?? undefined,
         capabilities,
@@ -644,18 +690,19 @@ export const useSession = create<SessionState>((set, get) => {
       const revert = input.revertOnEmptyStop;
       if (revert) {
         // 撤回刚发的那条使用者讯息，世界线回到发送前，并把文字放回输入框
-        await db.messages.delete(revert.id);
+        await deleteChatMessages([revert.message]);
         await db.chats.update(chatId, {
-          currentLeafId: revert.parentId,
+          currentLeafId: revert.message.parentId,
           updatedAt: Date.now(),
           vars: withPartialReply(baseVars, null),
         });
         set({
-          messages: await pathToLeaf(chatId, revert.parentId),
+          messages: await pathToLeaf(chatId, revert.message.parentId),
           draft: '',
           streaming: false,
           error: null,
-          restoreInput: revert.text,
+          restoreInput: revert.message.raw,
+          restoreImages: revert.images,
         });
       } else {
         await persistPartial(true);
@@ -710,15 +757,15 @@ export const useSession = create<SessionState>((set, get) => {
     card: CardPackage;
     parentId: string;
     userText: string;
+    userImageAssetIds?: string[];
     before: MessageRecord[];
     controller: AbortController;
-    revertOnEmptyStop?: { id: string; parentId: string | null; text: string };
+    revertOnEmptyStop?: RevertInput;
     restoreLeafOnEmpty?: string | null;
   }): Promise<void> => {
     const { chatId, card, parentId, userText, before, controller } = input;
     const settings = await readContextSettings();
     const active = await getActive();
-    const chat = await db.chats.get(chatId);
     const configRow = await db.configs.where('scope').equals('global').first();
     const summaryStreamer = active ? adapterFor(active.provider.protocol) : adapter;
     const summaryCfg = active
@@ -732,10 +779,10 @@ export const useSession = create<SessionState>((set, get) => {
       if (currentAbort === controller) currentAbort = null;
       const revert = input.revertOnEmptyStop;
       if (revert) {
-        await db.messages.delete(revert.id);
-        await db.chats.update(chatId, { currentLeafId: revert.parentId, updatedAt: Date.now() });
-        set({ messages: await pathToLeaf(chatId, revert.parentId), draft: '', streaming: false,
-          error, restoreInput: revert.text });
+        await deleteChatMessages([revert.message]);
+        await db.chats.update(chatId, { currentLeafId: revert.message.parentId, updatedAt: Date.now() });
+        set({ messages: await pathToLeaf(chatId, revert.message.parentId), draft: '', streaming: false,
+          error, restoreInput: revert.message.raw, restoreImages: revert.images });
       } else {
         const restoreLeaf = input.restoreLeafOnEmpty ?? parentId;
         if (input.restoreLeafOnEmpty !== undefined) {
@@ -751,7 +798,12 @@ export const useSession = create<SessionState>((set, get) => {
     }
 
     // 先量一次现在的占用：决定要不要按阈值主动压（① 掉出窗口 ② 达到 triggerPercent，两者取先到者）
-    const pre = await buildAssembly(chatId, card, before, userText, chat?.promptSnapshot ?? '', configRow, settings);
+    const build = () => buildAssembly(chatId, card, before, userText, input.userImageAssetIds, configRow, settings, active);
+    const pre = await build();
+    if (!active?.preset.capabilities.imageInput && pre.assembled.entries.some((entry) => entry.imageAssetIds?.length)) {
+      await stopBeforeReply(IMAGE_INPUT_UNSUPPORTED);
+      return;
+    }
     if (pre.assembled.totalTokens > pre.budget) {
       await stopBeforeReply('固定提示词或输入已超出模型上下文，请增大上下文或缩短内容。');
       return;
@@ -770,20 +822,26 @@ export const useSession = create<SessionState>((set, get) => {
       await stopBeforeReply(null);
       return;
     }
-    const final = await buildAssembly(chatId, card, before, userText, chat?.promptSnapshot ?? '', configRow, settings);
+    const final = await build();
     if (final.assembled.totalTokens > final.budget || (settings.summaryEnabled && final.uncoveredDropped > 0)) {
       await stopBeforeReply('上下文空间不足以保留尚未整理的对话，请增大上下文或调整摘要批次。');
       return;
     }
 
+    let messages: ChatMessage[];
+    try {
+      messages = await resolvePromptMessages(final.assembled, controller.signal);
+    } catch (err) {
+      await stopBeforeReply(controller.signal.aborted ? null : err instanceof Error ? err.message : String(err));
+      return;
+    }
     await streamReply({
       chatId,
       parentId,
       userText,
-      historyPath: before,
+      messages,
       card,
-      setup: chat?.promptSnapshot ?? '',
-      configRow,
+      active,
       controller,
       revertOnEmptyStop: input.revertOnEmptyStop,
       restoreLeafOnEmpty: input.restoreLeafOnEmpty,
@@ -808,9 +866,10 @@ export const useSession = create<SessionState>((set, get) => {
     streaming: false,
     summarizing: false,
     restoreInput: null,
+    restoreImages: [],
     error: null,
 
-    consumeRestoreInput: () => set({ restoreInput: null }),
+    consumeRestoreInput: () => set({ restoreInput: null, restoreImages: [] }),
 
     /**
      * 把會話狀態歸零。
@@ -837,6 +896,7 @@ export const useSession = create<SessionState>((set, get) => {
       streaming: false,
       summarizing: false,
       restoreInput: null,
+      restoreImages: [],
       error: null,
       memories: [],
       memoryCount: 0,
@@ -871,6 +931,7 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     openCard: async (cardId: string) => {
+      if (currentAbort) return;
       const card = await loadCardPackage(cardId);
       if (!card) {
         set({ ready: true, error: '这张卡片的数据不完整（多半来自旧版本）。请到「卡片」里删掉它，再重新导入或新建一张。' });
@@ -904,7 +965,12 @@ export const useSession = create<SessionState>((set, get) => {
       const thinkingLevel = resolveThinkingLevel(thinkingCfg, readChatThinkingValue(chat.vars));
       const rules = await loadRulesForChat(chat.id, card);
       const memories = await listSummaries(chat.id);
+      if (currentAbort) return;
       const inFlight = get().streaming || get().summarizing;
+      const messages = inFlight
+        ? get().messages
+        : await recoverPartialReply(chat.id, await pathToLeaf(chat.id, chat.currentLeafId), chat.vars);
+      if (currentAbort) return;
       set({
         ready: true,
         cardId,
@@ -916,9 +982,7 @@ export const useSession = create<SessionState>((set, get) => {
         chatId: chat.id,
         // 正在生成时不要把画面重设：draft / streaming 必须原样留着；
         // 若上次被系統回收，把留在 chat.vars 的半條回覆補回訊息樹
-        messages: inFlight
-          ? get().messages
-          : await recoverPartialReply(chat.id, await pathToLeaf(chat.id, chat.currentLeafId), chat.vars),
+        messages,
         regexRules: displayRules(rules),
         cardUiHtml: card.json.ui?.entry ? findText(card, card.json.ui.entry) ?? null : null,
         memoryCount: memories.length,
@@ -1002,18 +1066,17 @@ export const useSession = create<SessionState>((set, get) => {
       const configRow = await db.configs.where('scope').equals('global').first();
       const path = await pathToLeaf(chatId, chat?.currentLeafId ?? null);
       const built = await buildAssembly(
-        chatId, card, path, get().draft, chat?.promptSnapshot ?? '', configRow, settings,
+        chatId, card, path, get().draft, undefined, configRow, settings, await getActive(),
       );
 
       const LABELS: Record<EntrySource, string> = {
         'card-system': '系统提示词', mod: '系统提示词',
         'card-pre': '前置词', 'config-pre': '前置词',
         'config-prompt': '全局提示词',
-        'chat-setup': '初始设定',
         worldbook: '世界书', memory: '更早的对话摘要', history: '历史',
         'config-post': '后置词', 'card-post': '后置词', user: '本轮输入',
       };
-      const ORDER = ['系统提示词', '前置词', '全局提示词', '初始设定', '世界书', '更早的对话摘要', '历史', '后置词', '本轮输入', '其他'];
+      const ORDER = ['系统提示词', '前置词', '全局提示词', '世界书', '更早的对话摘要', '历史', '后置词', '本轮输入', '其他'];
       const orderOf = (label: string) => {
         const base = label.replace(/（.*$/, '');
         const at = ORDER.indexOf(base);
@@ -1049,11 +1112,12 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     startFromUi: async (cardId: string, prompt: string) => {
+      if (currentAbort) return;
       const card = await loadCardPackage(cardId);
       if (!card) return;
       const chatId = newId('chat_');
       await db.chats.add({
-        id: chatId, cardId, title: card.json.name, vars: {}, promptSnapshot: prompt,
+        id: chatId, cardId, title: card.json.name, vars: {}, promptSnapshot: '',
         providerId: null, modelPresetId: null, currentLeafId: null,
         createdAt: Date.now(), updatedAt: Date.now(), archived: 0,
       });
@@ -1064,17 +1128,23 @@ export const useSession = create<SessionState>((set, get) => {
       await get().send(prompt);
     },
 
-    send: async (text: string) => {
+    send: async (text: string, images: readonly ChatImage[] = []) => {
       const { chatId, card } = get();
       const clean = text.trim();
+      const restore = { restoreInput: clean, restoreImages: images };
       // 压缩期间禁止发送：它要读当前上下文，中途发消息会让摘要对不上
-      if (!chatId || !clean || get().streaming || get().summarizing || currentAbort || !card) return;
+      if (!chatId || (!clean && !images.length) || get().streaming || get().summarizing || currentAbort || !card) return;
       // 同步建立取消把手（見 streamReply 的說明）：這之後到真正串流之間還有一串 await
       const controller = new AbortController();
       currentAbort = controller;
       set({ streaming: true, error: null });
       let inserted = false;
       try {
+        validateChatImages(images);
+        if (images.length && !(await getActive())?.preset.capabilities.imageInput) {
+          set({ streaming: false, error: IMAGE_INPUT_UNSUPPORTED, ...restore });
+          return;
+        }
         const chat = await db.chats.get(chatId);
         if (!chat) throw new Error('找不到当前对话');
         const parentId = chat.currentLeafId ?? null;
@@ -1082,19 +1152,22 @@ export const useSession = create<SessionState>((set, get) => {
         if (parentId) {
           const tail = await db.messages.get(parentId);
           if (tail?.role === 'user') {
-            set({ streaming: false, restoreInput: clean, error: '上一轮还没有回复。请先按「重新生成」，或删掉那条消息再发。' });
+            set({ streaming: false, ...restore, error: '上一轮还没有回复。请先按「重新生成」，或删掉那条消息再发。' });
             return;
           }
         }
         if (controller.signal.aborted) {
-          set({ streaming: false, error: null, restoreInput: clean });
+          set({ streaming: false, error: null, ...restore });
           return;
         }
+        const assets = images.map(({ bytes, mime }) => ({ id: newId(CHAT_IMAGE_ASSET_PREFIX), bytes, mime, size: bytes.byteLength }));
         const userMsg: MessageRecord = {
           id: newId('m_'), chatId, parentId, role: 'user', raw: clean,
           status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: Date.now(),
+          ...(assets.length ? { imageAssetIds: assets.map(({ id }) => id) } : {}),
         };
-        await db.transaction('rw', db.messages, db.chats, async () => {
+        await db.transaction('rw', db.messages, db.chats, db.assets, async () => {
+          if (assets.length) await db.assets.bulkAdd(assets);
           await db.messages.add(userMsg);
           await db.chats.update(chatId, { currentLeafId: userMsg.id, updatedAt: Date.now() });
         });
@@ -1104,12 +1177,12 @@ export const useSession = create<SessionState>((set, get) => {
         set({ messages: historyPath, draft: '', streaming: true, error: null });
 
         await runTurn({
-          chatId, card, parentId: userMsg.id, userText: clean, before, controller,
-          revertOnEmptyStop: { id: userMsg.id, parentId, text: clean },
+          chatId, card, parentId: userMsg.id, userText: clean, userImageAssetIds: userMsg.imageAssetIds, before, controller,
+          revertOnEmptyStop: { message: userMsg, images },
         });
       } catch (err) {
         set({ streaming: false, error: err instanceof Error ? err.message : String(err),
-          ...(inserted ? {} : { restoreInput: clean }) });
+          ...(inserted ? {} : restore) });
       } finally {
         if (currentAbort === controller) currentAbort = null;
       }
@@ -1122,6 +1195,7 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     openChat: async (chatId: string) => {
+      if (currentAbort) return;
       const chat = await db.chats.get(chatId);
       if (!chat) return;
       const card = await loadCardPackage(chat.cardId);
@@ -1132,11 +1206,13 @@ export const useSession = create<SessionState>((set, get) => {
       const thinkingCfg = activePreset?.preset.thinking;
       const thinkingLevels = availableThinkingLevels(thinkingCfg);
       const thinkingLevel = resolveThinkingLevel(thinkingCfg, readChatThinkingValue(chat.vars));
+      if (currentAbort) return;
       const recoveredPath = await recoverPartialReply(
         chatId,
         await pathToLeaf(chatId, chat.currentLeafId),
         chat.vars,
       );
+      if (currentAbort) return;
       set({
         ready: true, cardId: chat.cardId, card, cardName: card.json.name, chatId,
         thinkingLevels,
@@ -1151,6 +1227,7 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     newChat: async () => {
+      if (currentAbort) return;
       const { cardId, card } = get();
       if (!cardId || !card) return;
       const chatId = newId('chat_');
@@ -1180,7 +1257,8 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     deleteChat: async (chatId: string) => {
-      await db.messages.where('chatId').equals(chatId).delete();
+      if (currentAbort) return;
+      await deleteChatMessages(await db.messages.where('chatId').equals(chatId).toArray());
       await db.memories.where('chatId').equals(chatId).delete();
       await db.chats.delete(chatId);
       const { chatId: current, cardId: cid } = get();
@@ -1202,6 +1280,7 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     deleteMessage: async (messageId: string) => {
+      if (currentAbort) return;
       const { chatId } = get();
       if (!chatId) return;
       const all = await db.messages.where('chatId').equals(chatId).toArray();
@@ -1217,7 +1296,7 @@ export const useSession = create<SessionState>((set, get) => {
         }
       }
       const target = all.find((m) => m.id === messageId);
-      for (const id of doomed) await db.messages.delete(id);
+      await deleteChatMessages(all.filter((m) => doomed.has(m.id)));
       const newLeaf = target?.parentId ?? null;
       await db.chats.update(chatId, { currentLeafId: newLeaf, updatedAt: Date.now() });
       set({ messages: await pathToLeaf(chatId, newLeaf) });
@@ -1256,6 +1335,7 @@ export const useSession = create<SessionState>((set, get) => {
           card,
           parentId: target.id,
           userText: target.raw,
+          userImageAssetIds: target.imageAssetIds,
           before: path.slice(0, -1),
           controller,
           restoreLeafOnEmpty: oldLeaf,
@@ -1287,6 +1367,7 @@ export const useSession = create<SessionState>((set, get) => {
           card,
           parentId: lastUser.id,
           userText: lastUser.raw,
+          userImageAssetIds: lastUser.imageAssetIds,
           before: historyPath,
           controller,
           restoreLeafOnEmpty: oldLeaf,

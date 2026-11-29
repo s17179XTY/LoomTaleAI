@@ -1,4 +1,4 @@
-import { estimateTokens } from './budget';
+import { estimateTokens, ESTIMATED_TOKENS_PER_IMAGE } from './budget';
 import { buildExchanges, coveredMessageIds, type Exchange } from './window';
 
 /**
@@ -14,6 +14,7 @@ export interface PlanMessage {
   id: string;
   role: 'user' | 'assistant';
   raw: string;
+  imageCount?: number;
 }
 
 export interface PlanSummary {
@@ -75,7 +76,7 @@ export function planSummaryGroups(input: SummaryPlanInput): SummaryPlan {
 
   const pairTokens = (ex: Exchange): number => ex.ids.reduce((sum, id) => {
     const row = path[idxOf.get(id)!];
-    return sum + estimate(row.raw);
+    return sum + estimate(row.raw) + (row.imageCount ?? 0) * ESTIMATED_TOKENS_PER_IMAGE;
   }, 0);
 
   const budget = input.budget;

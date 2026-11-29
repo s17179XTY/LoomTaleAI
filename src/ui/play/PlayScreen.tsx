@@ -42,6 +42,7 @@ export default function PlayScreen() {
   const streaming = useSession((s) => s.streaming);
   const summarizing = useSession((s) => s.summarizing);
   const restoreInput = useSession((s) => s.restoreInput);
+  const restoreImages = useSession((s) => s.restoreImages);
   const consumeRestoreInput = useSession((s) => s.consumeRestoreInput);
   const preview = useSession((s) => s.preview);
   const modelLabel = useSession((s) => s.modelLabel);
@@ -286,6 +287,7 @@ export default function PlayScreen() {
                     key={m.id}
                     role={m.role}
                     raw={m.raw}
+                    imageAssetIds={m.imageAssetIds}
                     rules={regexRules}
                     avatarText={m.role === 'assistant' ? avatarText : undefined}
                     avatarUrl={m.role === 'assistant' ? (avatarUrl ?? undefined) : undefined}
@@ -318,7 +320,7 @@ export default function PlayScreen() {
                 </div>
               )}
               {error && (
-                <div className="mx-3 my-2 whitespace-pre-wrap rounded-2xl bg-red-50 px-3.5 py-2.5 text-[12px] leading-relaxed text-red-600">
+                <div role="alert" className="mx-3 my-2 whitespace-pre-wrap rounded-2xl bg-red-50 px-3.5 py-2.5 text-[12px] leading-relaxed text-red-600">
                   {error}
                   {!streaming && !summarizing && messages[messages.length - 1]?.role === 'assistant'
                     && ['error', 'incomplete'].includes(messages[messages.length - 1].status) && (
@@ -363,7 +365,11 @@ export default function PlayScreen() {
         )}
       </main>
 
+      {showPage && cardUiHtml && error && (
+        <p role="alert" className="mx-3 my-1 rounded-xl bg-red-50 px-3 py-2 text-[12px] text-red-600">{error}</p>
+      )}
       <Composer
+        key={chatId ?? 'default'}
         draftKey={chatId ?? 'default'}
         disabled={!ready}
         streaming={streaming}
@@ -372,8 +378,9 @@ export default function PlayScreen() {
           ? Math.max(1, Math.round((info.totalTokens / info.budget) * 100))
           : 0}
         restoreText={restoreInput}
+        restoreImages={restoreImages}
         onConsumeRestore={consumeRestoreInput}
-        onSend={(t) => void send(t)}
+        onSend={(t, images) => void send(t, images)}
         onStop={stop}
         onOpenContext={() => void openSheet('context')}
       />
@@ -432,6 +439,7 @@ export default function PlayScreen() {
                 <button
                   type="button"
                   className="dsh-btn mb-2 w-full py-2.5 text-[13px]"
+                  disabled={streaming || summarizing}
                   onClick={() => { void newChat(); setSheet(null); }}
                 >
                   新建对话
@@ -457,6 +465,7 @@ export default function PlayScreen() {
                         <button
                           type="button"
                           className="min-w-0 flex-1 text-left"
+                          disabled={streaming || summarizing}
                           onClick={() => { void openChat(c.id); setSheet(null); }}
                         >
                           <div className="flex items-center gap-2">
@@ -483,6 +492,7 @@ export default function PlayScreen() {
                         <button
                           type="button"
                           aria-label={`删除 ${c.title}`}
+                          disabled={streaming || summarizing}
                           className="shrink-0 rounded-full p-2 text-slate-400 active:bg-black/5"
                           onClick={async () => {
                             await deleteChat(c.id);

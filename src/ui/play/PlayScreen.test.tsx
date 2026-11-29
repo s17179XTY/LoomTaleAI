@@ -56,6 +56,22 @@ afterEach(async () => {
 });
 
 describe('游玩页', () => {
+  it('输入框左侧有图片选择入口，重开对话后能显示随讯息保存的图片', async () => {
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    expect(screen.getByRole('button', { name: '添加图片' })).toBeTruthy();
+    const chatId = useSession.getState().chatId!;
+    const bytes = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10).buffer;
+    await db.assets.add({ id: 'msgimg_playtest', mime: 'image/png', size: bytes.byteLength, bytes });
+    await db.messages.add({ id: 'm_playtest', chatId, parentId: null, role: 'user', raw: '',
+      status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: 1, imageAssetIds: ['msgimg_playtest'] });
+    await db.chats.update(chatId, { currentLeafId: 'm_playtest' });
+    await useSession.getState().openChat(chatId);
+    expect(await screen.findByRole('img', { name: '聊天图片 1' })).toBeTruthy();
+    await useSession.getState().deleteMessage('m_playtest');
+    expect(await db.assets.get('msgimg_playtest')).toBeUndefined();
+  });
+
   it('网络中断后直接点重新生成能恢复，半条原文仍留在旧分支', async () => {
     setAdapter({
       id: 'mock', async listModels() { return []; },

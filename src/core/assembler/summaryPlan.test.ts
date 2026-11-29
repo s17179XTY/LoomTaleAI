@@ -25,6 +25,11 @@ const base = {
 };
 
 describe('摘要计划：压哪几对、怎么分组', () => {
+  it('图片占用达到阈值时只压到目标，不额外挤掉后面的图片', () => {
+    const path = msgs(6).map((m) => ({ ...m, imageCount: m.role === 'user' ? 1 : 0 }));
+    const plan = planSummaryGroups({ ...base, path, windowIds: path.map((m) => m.id), totalTokens: 3500, budget: 3800 });
+    expect(plan.picked.map((e) => e.ids[0])).toEqual(['u1']);
+  });
   it('没到阈值：只压掉出窗口的交换', () => {
     const plan = planSummaryGroups({ ...base, path: msgs(6), windowIds: ['u3', 'a3'] });
     expect(plan.picked.map((e) => e.ids[0])).toEqual(['u1', 'u2']);

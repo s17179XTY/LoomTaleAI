@@ -21,6 +21,8 @@ describe('卡片编辑器', () => {
     render(<CardEditorScreen cardId={id} />);
     await waitFor(() => expect(screen.getByText(/寻找新XP/)).toBeTruthy());
     fireEvent.click(screen.getByText('提示词'));
+    expect(screen.queryByText(/互动页的【初始信息设定】/)).toBeNull();
+    expect(screen.getByText(/④ 世界书/)).toBeTruthy();
     const areas = screen.getAllByRole('textbox');
     fireEvent.change(areas[0], { target: { value: '新的前置词' } });
     fireEvent.click(screen.getByText('保存'));

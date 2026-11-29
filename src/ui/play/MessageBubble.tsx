@@ -3,6 +3,7 @@ import { renderMessage } from '../../core/render/pipeline';
 import type { RegexRule } from '../../core/cards/regex';
 import Collapse from '../components/Collapse';
 import OptionBar from '../components/OptionBar';
+import { StoredChatImage } from './ChatImageView';
 
 export interface MessageActions {
   onRegenerate?: () => void;
@@ -12,10 +13,11 @@ export interface MessageActions {
 }
 
 export default function MessageBubble({
-  role, raw, onOption, showOptions, streaming, rules, actions, avatarText, avatarUrl,
+  role, raw, onOption, showOptions, streaming, rules, actions, avatarText, avatarUrl, imageAssetIds,
 }: {
   role: 'user' | 'assistant';
   raw: string;
+  imageAssetIds?: string[];
   onOption: (text: string) => void;
   showOptions: boolean;
   streaming?: boolean;
@@ -35,13 +37,18 @@ export default function MessageBubble({
           <button
             type="button"
             onClick={() => setShowActions((v) => !v)}
-            className="dsh-bubble-user whitespace-pre-wrap px-3.5 py-2.5 text-left leading-relaxed"
+            className="dsh-bubble-user min-w-0 max-w-full whitespace-pre-wrap break-words px-3.5 py-2.5 text-left leading-relaxed"
           >
-            {raw}
+            {imageAssetIds?.length ? (
+              <span className="flex flex-col items-start gap-2">
+                {imageAssetIds.map((assetId, index) => <StoredChatImage key={assetId} assetId={assetId} index={index} />)}
+                {raw && <span>{raw}</span>}
+              </span>
+            ) : raw}
           </button>
           {showActions && (
             <div className="mt-1.5 flex gap-3 text-[11px] text-slate-400">
-              {actions?.onCopy && <button type="button" onClick={actions.onCopy}>复制</button>}
+              {raw && actions?.onCopy && <button type="button" onClick={actions.onCopy}>复制</button>}
               {actions?.onBranch && <button type="button" onClick={actions.onBranch}>从这里重开</button>}
               {actions?.onDelete && <button type="button" className="text-red-400" onClick={actions.onDelete}>删除</button>}
             </div>

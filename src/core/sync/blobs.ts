@@ -1,4 +1,4 @@
-import type { DshDB } from '../storage/db';
+import type { BlobStateRecord, DshDB } from '../storage/db';
 import { BLOB_INLINE_LIMIT, blobIdFor, decryptBlob, encryptBlob } from './blob';
 import { readRowForSync, type EngineContext } from './engine';
 import { setApplyingRemote } from './outbox';
@@ -102,14 +102,19 @@ export async function ensureBlobLocal(
   ctx: EngineContext,
   kind: SyncKind,
   id: string,
+  queued?: BlobStateRecord,
 ): Promise<'have' | 'fetched' | 'pending' | 'broken'> {
   if (!isBlobBackedKind(kind)) return 'have';
 
   const plaintext = await plaintextOf(ctx.db, kind, id);
-  if (plaintext && plaintext.byteLength > 0) return 'have';
+  if (plaintext && plaintext.byteLength > 0) {
+    if (queued?.remoteBlobId) await ctx.db.blobState.delete(queued.blobId);
+    return 'have';
+  }
 
-  const state = (await ctx.db.blobState.where('refId').equals(id).toArray()).find((s) => s.blobId);
+  const state = queued ?? (await ctx.db.blobState.where('refId').equals(id).toArray()).find((s) => s.blobId);
   if (!state) return 'pending';
+  const cloudId = state.remoteBlobId ?? state.blobId;
 
   // 記錄已經被刪掉（或換過內容）：這顆 blob 的參照就是孤兒，直接回收，
   // 否則每台裝置每次同步都會對它發一次 GET（最多 20 次），永遠不會收斂。
@@ -121,7 +126,7 @@ export async function ensureBlobLocal(
 
   let body: Uint8Array | null = null;
   try {
-    body = await ctx.client.getBlob(state.blobId);
+    body = await ctx.client.getBlob(cloudId);
   } catch {
     // 單顆 blob 的 429/500 不該拖垮整次同步：當成「還沒傳播」下次再試
     return 'pending';
@@ -133,12 +138,12 @@ export async function ensureBlobLocal(
   let plain: Uint8Array<ArrayBuffer>;
   try {
     // decryptBlob 會先試舊格式（信封帶的隨機 fileKey），再試 v2 決定性金鑰
-    plain = await decryptBlob(ctx.dek, state.blobId, copy, state.fileKey);
+    plain = await decryptBlob(ctx.dek, cloudId, copy, state.fileKey);
   } catch {
     // 壞資料不該讓整次 sync 失敗（以前就是這樣：一個舊 blob 解不開 → 「同步失敗」+ 一句看不懂的
     // OperationError，其他資料也跟著永遠同步不了）。標記 broken、跳過，UI 會提示。
     console.warn('[sync] blob 解密失敗，已跳過（可能是舊版同步遺留的壞資料）', {
-      kind, id, blobIdPrefix: state.blobId.slice(0, 10), legacyFileKey: Boolean(state.fileKey),
+      kind, id, blobIdPrefix: cloudId.slice(0, 10), legacyFileKey: Boolean(state.fileKey),
     });
     await ctx.db.blobState.put({ ...state, state: 'broken' });
     return 'broken';
@@ -147,11 +152,17 @@ export async function ensureBlobLocal(
   setApplyingRemote(true);
   try {
     if (kind === 'assetMeta') {
-      await ctx.db.table('assets').put({ ...row, bytes: plain.buffer, size: plain.byteLength });
+      if (state.remoteBlobId) {
+        // 聊天图片在下载过程中可能被玩家删除；update 不会重新创建已删除的素材。
+        await ctx.db.assets.update(id, { bytes: plain.buffer, size: plain.byteLength });
+      } else {
+        await ctx.db.table('assets').put({ ...row, bytes: plain.buffer, size: plain.byteLength });
+      }
     } else {
       await ctx.db.table('cardFiles').put({ ...row, text: new TextDecoder().decode(plain) });
     }
-    await ctx.db.blobState.put({ ...state, state: 'uploaded', size: plain.byteLength });
+    if (state.remoteBlobId) await ctx.db.blobState.delete(state.blobId);
+    else await ctx.db.blobState.put({ ...state, state: 'uploaded', size: plain.byteLength });
   } finally {
     setApplyingRemote(false);
   }
@@ -171,7 +182,7 @@ export async function ensureBlobLocal(
 export async function migrateBlobKeys(ctx: EngineContext): Promise<{ repaired: number; pending: number }> {
   const rows = await ctx.db.blobState.toArray();
   const candidates = rows.filter(
-    (s) => s.kind && (s.state === 'broken' || s.state === 'remote' || (s.state === 'uploaded' && Boolean(s.fileKey))),
+    (s) => s.kind && !s.remoteBlobId && (s.state === 'broken' || s.state === 'remote' || (s.state === 'uploaded' && Boolean(s.fileKey))),
   );
 
   let repaired = 0;

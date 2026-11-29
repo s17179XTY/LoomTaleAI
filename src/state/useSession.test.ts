@@ -49,6 +49,123 @@ beforeEach(async () => {
 });
 
 describe('会话 store', () => {
+  const image = { mime: 'image/png' as const, bytes: Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10).buffer };
+  const reply = () => new Response('data: {"choices":[{"delta":{"content":"收到"}}]}\n\ndata: [DONE]\n\n');
+
+  async function selectImageModel(imageInput: boolean) {
+    const providerId = await saveProvider({ label: '图片测试', protocol: 'openai', baseUrl: 'https://model.test' });
+    const presetId = await savePreset({ providerId, model: 'test-model', capabilities: { imageInput } });
+    await setActive(providerId, presetId);
+  }
+
+  it('旧快照里的互动页设定不独立注入；第一条用户消息只随历史窗口出现', async () => {
+    const setup = '【初始信息设定】本轮独有设定';
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) => reply());
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      await selectImageModel(false);
+      await db.settings.bulkPut([
+        { key: 'summaryEnabled', value: '0' },
+        { key: SETTING_CONTEXT_MODE, value: 'recent' },
+        { key: SETTING_CONTEXT_LIMIT, value: '2' },
+      ]);
+      await useSession.getState().init();
+      await db.chats.update(useSession.getState().chatId!, { promptSnapshot: setup });
+      await useSession.getState().send(setup);
+      await useSession.getState().send('后续一');
+      await useSession.getState().send('后续二');
+      expect(fetcher.mock.calls.map(([, req]) => JSON.parse(req.body as string).messages
+        .filter((m: { content: string }) => m.content === setup).map((m: { role: string }) => m.role)))
+        .toEqual([['user'], ['user'], []]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('只发图片也会落库，重开后发送历史图片，移出窗口后不再发送', async () => {
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) => reply());
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      await selectImageModel(true);
+      await db.settings.put({ key: 'summaryEnabled', value: '0' });
+      await db.settings.put({ key: SETTING_CONTEXT_MODE, value: 'recent' });
+      await db.settings.put({ key: SETTING_CONTEXT_LIMIT, value: '2' });
+      await useSession.getState().init();
+      const chatId = useSession.getState().chatId!;
+      const picture = { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } };
+      await useSession.getState().send('', [image]);
+      const first = useSession.getState().messages[0];
+      expect(first?.raw).toBe('');
+      const stored = await db.assets.get(first.imageAssetIds![0]);
+      expect(new Uint8Array(stored!.bytes)).toEqual(new Uint8Array(image.bytes));
+      useSession.getState().reset();
+      await useSession.getState().openChat(chatId);
+      expect(useSession.getState().messages[0].imageAssetIds).toEqual(first.imageAssetIds);
+      await useSession.getState().send('看看第二张', [image]);
+      await useSession.getState().send('最近的是？');
+      const userContents = fetcher.mock.calls.map(([, req]) =>
+        JSON.parse(req.body as string).messages.filter((m: { role: string }) => m.role === 'user')
+          .map((m: { content: unknown }) => m.content));
+      expect(userContents).toEqual([
+        [[picture]],
+        [[picture], [{ type: 'text', text: '看看第二张' }, picture]],
+        [[{ type: 'text', text: '看看第二张' }, picture], '最近的是？'],
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('文字模型不会把本轮图片或历史图片静默丢弃', async () => {
+    await selectImageModel(false);
+    await useSession.getState().init();
+    const fetcher = vi.fn(async () => reply());
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      await useSession.getState().send('保留草稿', [image]);
+      expect(useSession.getState().error).toContain('不支持图片');
+      expect(useSession.getState().restoreImages).toEqual([image]);
+      expect(await db.messages.count()).toBe(0);
+      await selectImageModel(true);
+      await useSession.getState().send('', [image]);
+      await selectImageModel(false);
+      await useSession.getState().send('跟进');
+      expect(useSession.getState().error).toContain('不支持图片');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(await db.messages.count()).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('图片请求等待期间不切换对话，首字前停止会归还图片草稿并移除素材', async () => {
+    await selectImageModel(true);
+    await useSession.getState().init();
+    const another = useSession.getState().chatId!;
+    await useSession.getState().newChat();
+    const current = useSession.getState().chatId!;
+    const fetcher = vi.fn((_url: string, req: RequestInit) => new Promise<Response>((_, reject) =>
+      req.signal?.addEventListener('abort', () => reject(abortError())),
+    ));
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      const pending = useSession.getState().send('', [image]);
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      const assetId = useSession.getState().messages[0].imageAssetIds![0];
+      await useSession.getState().openChat(another);
+      expect(useSession.getState().chatId).toBe(current);
+      expect(useSession.getState().streaming).toBe(true);
+      useSession.getState().stop();
+      await pending;
+      expect(useSession.getState().restoreInput).toBe('');
+      expect(useSession.getState().restoreImages).toEqual([image]);
+      expect(await db.assets.get(assetId)).toBeUndefined();
+    } finally {
+      useSession.getState().stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('网络中断保留半条回复并标为未完成，重新生成保留旧分支且不重复用户消息', async () => {
     setAdapter({
       id: 'mock', async listModels() { return []; },

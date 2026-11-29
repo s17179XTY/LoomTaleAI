@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { ChatImage } from '../core/storage/chatImages';
 
 /**
  * 输入框草稿（按对话 id 存）。
@@ -9,19 +10,30 @@ import { create } from 'zustand';
  */
 export interface ComposerDraftState {
   texts: Record<string, string>;
+  images: Record<string, readonly ChatImage[]>;
   setText: (key: string, text: string) => void;
+  setImages: (key: string, images: readonly ChatImage[]) => void;
   clear: (key: string) => void;
 }
 
 export const useComposer = create<ComposerDraftState>((set) => ({
   texts: {},
+  images: {},
+  setImages: (key, images) => set((state) => {
+    const next = { ...state.images };
+    if (images.length) next[key] = images;
+    else delete next[key];
+    return { images: next };
+  }),
   setText: (key, text) => set((state) => (
     state.texts[key] === text ? state : { texts: { ...state.texts, [key]: text } }
   )),
   clear: (key) => set((state) => {
-    if (state.texts[key] === undefined) return state;
-    const next = { ...state.texts };
-    delete next[key];
-    return { texts: next };
+    if (state.texts[key] === undefined && state.images[key] === undefined) return state;
+    const texts = { ...state.texts };
+    const images = { ...state.images };
+    delete texts[key];
+    delete images[key];
+    return { texts, images };
   }),
 }));

@@ -44,6 +44,30 @@ async function account() {
 }
 
 describe('兩裝置整合（spec §12 驗收標準 2 / 4 / 7）', () => {
+  it('同一张聊天图片被重复发送时，第二台设备能解密取回每一条消息的图片', async () => {
+    const { client, dek } = await account();
+    const dbA = await device(`chat-images-a-${rnd()}`);
+    const dbB = await device(`chat-images-b-${rnd()}`);
+    const bytes = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10).buffer;
+    for (const id of ['m1', 'm2']) {
+      const assetId = `msgimg_${id}`;
+      await dbA.assets.add({ id: assetId, mime: 'image/png', size: bytes.byteLength, bytes });
+      await dbA.messages.add({ id, chatId: 'chat_x', parentId: null, role: 'user', raw: '',
+        imageAssetIds: [assetId], status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: 1 });
+    }
+    await syncNow({ db: dbA, client, dek, deviceId: 'dev_a' });
+    const uploaded = await dbA.blobState.toArray();
+    expect(uploaded).toHaveLength(1);
+    const ciphertext = await client.getBlob(uploaded[0].blobId);
+    expect(new TextDecoder().decode(ciphertext?.slice(0, 5))).toBe('DSHB1');
+    await syncNow({ db: dbB, client, dek, deviceId: 'dev_b' });
+    for (const id of ['m1', 'm2']) {
+      const msg = await dbB.messages.get(id);
+      const img = await dbB.assets.get(msg!.imageAssetIds![0]);
+      expect(img?.bytes).toEqual(bytes);
+    }
+  });
+
   it('驗收 2：A 發訊息 → B 拉到且解密可讀，訊息樹 parentId 完整', async () => {
     const { client, dek } = await account();
     const dbA = await device(`int-a-${rnd()}`);

@@ -1,5 +1,9 @@
-import { useEffect } from 'react';
+import { useLayoutEffect, useRef, useState, type ChangeEvent } from 'react';
 import { useComposer } from '../../state/useComposer';
+import { MAX_CHAT_IMAGES, prepareChatImage, type ChatImage } from '../../core/storage/chatImages';
+import { useChatImageUrl } from './ChatImageView';
+
+const NO_IMAGES: readonly ChatImage[] = [];
 
 /**
  * 底部输入列。
@@ -12,7 +16,7 @@ import { useComposer } from '../../state/useComposer';
  * `safe-bottom` 只给整个画面最底部的那一条（在 AppShell 的导航上），这里只留一般内距。
  */
 export default function Composer({
-  draftKey, disabled, streaming, summarizing, contextPercent, restoreText, onConsumeRestore,
+  draftKey, disabled, streaming, summarizing, contextPercent, restoreText, restoreImages, onConsumeRestore,
   onSend, onStop, onOpenContext,
 }: {
   /** 草稿归属（对话 id）；换对话就换一份草稿 */
@@ -23,41 +27,116 @@ export default function Composer({
   /** 0–100，画成输入框右边的环形进度图标 */
   contextPercent?: number;
   restoreText?: string | null;
+  restoreImages?: readonly ChatImage[];
   onConsumeRestore?: () => void;
-  onSend: (text: string) => void;
+  onSend: (text: string, images: readonly ChatImage[]) => void;
   onStop?: () => void;
   onOpenContext?: () => void;
 }) {
   const key = draftKey || 'default';
   const text = useComposer((s) => s.texts[key] ?? '');
+  const images = useComposer((s) => s.images[key] ?? NO_IMAGES);
   const locked = Boolean(streaming || summarizing);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const selection = useRef<symbol | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [imageError, setImageError] = useState('');
 
-  // 在第一个字之前按了停止 → 把刚发的那句话放回输入框，让人改完再发
-  useEffect(() => {
+  // 在第一个字之前按停止或发送被拒 → 恢复完整草稿，包括只发图片的情况。
+  useLayoutEffect(() => {
     if (restoreText !== null && restoreText !== undefined) {
       useComposer.getState().setText(key, restoreText);
+      useComposer.getState().setImages(key, restoreImages ?? NO_IMAGES);
       onConsumeRestore?.();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [restoreText]);
+  }, [key, onConsumeRestore, restoreImages, restoreText]);
 
+  useLayoutEffect(() => {
+    const box = textarea.current;
+    if (!box) return;
+    const resize = () => {
+      box.style.height = '0px';
+      box.style.height = `${box.scrollHeight}px`;
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [text]);
+
+  useLayoutEffect(() => () => { selection.current = null; }, [key]);
+
+  const pick = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? []);
+    // 移除后可以再次选择同一文件。
+    event.target.value = '';
+    if (!files.length || disabled || locked || selection.current) return;
+    if (files.length + images.length > MAX_CHAT_IMAGES) {
+      setImageError(`每条消息最多添加 ${MAX_CHAT_IMAGES} 张图片。`);
+      return;
+    }
+    const ticket = Symbol();
+    selection.current = ticket;
+    setPreparing(true);
+    setImageError('');
+    const added: ChatImage[] = [];
+    let failure = '';
+    // 逐张解码，避免手机同时展开多张原图。
+    for (const file of files) {
+      try {
+        added.push(await prepareChatImage(file));
+      } catch (err) {
+        failure ||= err instanceof Error ? err.message : '无法读取所选图片。';
+      }
+      if (selection.current !== ticket) return;
+    }
+    useComposer.getState().setImages(key, [...images, ...added]);
+    setImageError(failure);
+    setPreparing(false);
+    selection.current = null;
+  };
+
+  const canSend = !disabled && !locked && !preparing && (Boolean(text.trim()) || images.length > 0);
   const submit = () => {
-    if (!text.trim() || disabled || locked) return;
-    onSend(text);
+    if (!canSend) return;
     useComposer.getState().clear(key);
+    setImageError('');
+    onSend(text, images);
   };
 
   return (
     <div className="dsh-tabbar px-3 pb-1 pt-2.5">
+      {images.length > 0 && (
+        <div className="mb-2 flex flex-wrap gap-2">
+          {images.map((image, index) => (
+            <DraftImage key={index} image={image} index={index} disabled={disabled || locked || preparing}
+              onRemove={() => useComposer.getState().setImages(key, images.filter((_, i) => i !== index))} />
+          ))}
+        </div>
+      )}
+      {imageError && <p role="alert" className="mb-2 text-[12px] text-red-600">{imageError}</p>}
+      {preparing && <p role="status" className="mb-2 text-[12px] text-slate-500">正在处理图片…</p>}
       <div className="flex items-end gap-2">
-        <div className="dsh-input flex flex-1 items-end px-3.5 py-2.5">
+        <button type="button" aria-label="添加图片" onClick={() => fileInput.current?.click()}
+          disabled={disabled || locked || preparing || images.length >= MAX_CHAT_IMAGES}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-slate-600 active:bg-black/5 disabled:opacity-40">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+            <rect x="3.5" y="4" width="17" height="16" rx="3" />
+            <path d="m4 16 4.5-4.5 3.5 3.5 2.5-2.5L20 18" strokeLinecap="round" strokeLinejoin="round" />
+            <circle cx="15.5" cy="8.5" r="1.25" />
+          </svg>
+        </button>
+        <input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif"
+          hidden aria-label="选择聊天图片" disabled={disabled || locked || preparing} onChange={(e) => void pick(e)} />
+        <div className="dsh-input flex min-w-0 flex-1 items-end px-3.5 py-2.5">
           <textarea
+            ref={textarea}
             value={text}
             disabled={disabled || locked}
             onChange={(e) => useComposer.getState().setText(key, e.target.value)}
             rows={1}
             placeholder={summarizing ? '正在整理之前的记忆…' : streaming ? 'AI 正在回复…' : '开始你的第一次 AI 聊天吧'}
-            className="max-h-32 min-h-[22px] flex-1 resize-none bg-transparent text-[14px] leading-relaxed outline-none placeholder:text-slate-400 disabled:opacity-60"
+            className="max-h-[min(8rem,30dvh)] min-h-[22px] min-w-0 flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed outline-none placeholder:text-slate-400 disabled:opacity-60"
           />
         </div>
 
@@ -85,13 +164,26 @@ export default function Composer({
           <button
             type="button"
             onClick={submit}
-            disabled={disabled || !text.trim()}
+            disabled={!canSend}
             className="dsh-btn h-11 min-w-[64px] shrink-0 px-4 text-[14px]"
           >
             发送
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+function DraftImage({ image, index, disabled, onRemove }: {
+  image: ChatImage; index: number; disabled?: boolean; onRemove: () => void;
+}) {
+  const url = useChatImageUrl(image.bytes, image.mime);
+  return (
+    <div className="relative h-16 w-16 shrink-0 rounded-xl bg-slate-100">
+      {url && <img src={url} alt={`待发送图片 ${index + 1}`} className="h-full w-full rounded-xl object-cover" />}
+      <button type="button" aria-label={`移除图片 ${index + 1}`} disabled={disabled} onClick={onRemove}
+        className="absolute right-0 top-0 h-8 w-8 rounded-full bg-slate-900/75 text-white disabled:opacity-40">×</button>
     </div>
   );
 }

@@ -2,7 +2,7 @@ export type EntryPosition = 'pre' | 'system' | 'before-history' | 'history' | 'a
 export type EntrySource =
   | 'card-pre' | 'card-system' | 'card-post'
   | 'config-prompt' | 'config-pre' | 'config-post'
-  | 'mod' | 'worldbook' | 'memory' | 'history' | 'user' | 'chat-setup';
+  | 'mod' | 'worldbook' | 'memory' | 'history' | 'user';
 
 export interface PromptEntry {
   id: string;
@@ -15,6 +15,7 @@ export interface PromptEntry {
   mutable: boolean;
   /** 历史条目对应的原始消息，供按完整交换裁剪使用。 */
   sourceMessageId?: string;
+  imageAssetIds?: string[];
 }
 
 export interface MacroContext {
@@ -25,7 +26,7 @@ export interface CardPromptParts {
   description: string; persona: string; scenario: string;
 }
 export interface ConfigParts { prompt: string; prePrompt: string; postPrompt: string; }
-export interface HistoryMessage { id: string; role: 'user' | 'assistant'; content: string; }
+export interface HistoryMessage { id: string; role: 'user' | 'assistant'; content: string; imageAssetIds?: string[]; }
 /** @deprecated 旧版「近期/永久记忆」条目；新版改用 SummaryItem */
 export interface MemoryItem { id: string; tier: 'recent' | 'permanent'; text: string; dateLabel: string; }
 /** 一条「掉出上下文窗口的交换」的压缩结果 */
@@ -59,7 +60,7 @@ export interface AssembleInput {
   mods?: ModItem[];
   history: HistoryMessage[];
   userInput: string;
-  setup?: string;
+  userImageAssetIds?: string[];
   macros: MacroContext;
   limits: Limits;
   worldbookMatch?: { caseSensitive?: boolean; wholeWord?: boolean };
