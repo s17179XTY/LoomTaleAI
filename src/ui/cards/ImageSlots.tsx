@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import { readFileBytes } from './fileUtils';
 import {
-  AVATAR_MAX_EDGE, COVER_MAX_EDGE, assertUploadableImage, compressImage,
+  AVATAR_MAX_EDGE, COVER_MAX_EDGE, IMAGE_MAX_BYTES, assertUploadableImage, sniffImageMime,
+  type CompressedImage,
 } from '../../core/storage/image';
 import type { CardPackage } from '../../core/cards/package';
 import { useSync } from '../../state/useSync';
 import { useNav } from '../../state/useNav';
+import { findCardAsset } from './cardAssets';
+import CardImageCrop from './CardImageCrop';
+
+type ImageSlot = 'cover' | 'avatar';
+const SLOT_PATHS: Record<ImageSlot, string> = { cover: 'assets/cover.png', avatar: 'assets/avatar.png' };
 
 /**
  * 卡片的封面与聊天头像。
@@ -23,29 +29,54 @@ export default function ImageSlots({ pkg, onChange }: {
   const username = useSync((s) => s.username);
   const showToast = useNav((s) => s.showToast);
   const canUpload = Boolean(username);
+  const requestId = useRef(0);
+  const [pending, setPending] = useState<{ slot: ImageSlot; bytes: Uint8Array; existingPath?: string } | null>(null);
 
-  const pick = async (file: File, slot: 'cover' | 'avatar') => {
+  useEffect(() => {
+    setPending(null);
+    return () => { requestId.current++; };
+  }, [username]);
+
+  const pick = async (file: File, slot: ImageSlot) => {
+    const request = ++requestId.current;
     try {
-      const raw = await readFileBytes(file);
-      const bytes = new Uint8Array(raw);
-      const mime = assertUploadableImage(bytes);
-      const out = await compressImage(bytes, mime, slot === 'cover' ? COVER_MAX_EDGE : AVATAR_MAX_EDGE);
-      const path = slot === 'cover' ? 'assets/cover.png' : 'assets/avatar.png';
-      const next: CardPackage = {
-        ...pkg,
-        assets: [...pkg.assets.filter((a) => a.path !== path), { path, mime: out.mime, bytes: out.bytes }],
-      };
-      if (slot === 'cover') next.json = { ...pkg.json, cover: path };
-      else next.json = { ...pkg.json, avatar: path };
-      onChange(next);
-      showToast(slot === 'cover' ? '封面已更新，记得点右上角保存' : '头像已更新，记得点右上角保存');
+      if (file.size > IMAGE_MAX_BYTES) throw new Error('图片太大了，请压到 10 MB 以内');
+      const bytes = await readFileBytes(file);
+      assertUploadableImage(bytes);
+      if (request === requestId.current) setPending({ slot, bytes });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
+      if (request === requestId.current) showToast(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const cover = pkg.assets.find((a) => a.path === (pkg.json.cover ?? 'assets/cover.png'));
-  const avatarAsset = pkg.assets.find((a) => a.path === (pkg.json.avatar ?? 'assets/avatar.png'));
+  const cover = findCardAsset(pkg, pkg.json.cover ?? SLOT_PATHS.cover);
+  const avatarAsset = findCardAsset(pkg, pkg.json.avatar ?? SLOT_PATHS.avatar);
+  const adjust = (slot: ImageSlot, asset: NonNullable<typeof cover>) => {
+    requestId.current++;
+    setPending({ slot, bytes: asset.bytes, existingPath: asset.path });
+  };
+  const apply = (out: CompressedImage) => {
+    if (!pending || !canUpload) return;
+    const { slot, bytes, existingPath } = pending;
+    setPending(null);
+    if (existingPath && out.bytes === bytes && pkg.json[slot] === existingPath) return;
+    const otherPath = slot === 'cover' ? avatarAsset?.path : cover?.path;
+    let path = existingPath && existingPath !== otherPath ? existingPath : SLOT_PATHS[slot];
+    // 导入的卡可让两个槽共用一张图；单独调整时不能悄悄替换另一槽的图。
+    if (path === otherPath || pkg.texts.some((file) => file.path === path)) {
+      let n = 1;
+      do { path = `assets/${slot}-${n++}.png`; }
+      while (pkg.assets.some((asset) => asset.path === path) || pkg.texts.some((file) => file.path === path));
+    }
+    onChange({
+      ...pkg,
+      json: { ...pkg.json, [slot]: path },
+      assets: [...pkg.assets.filter((asset) => asset.path !== path), { path, mime: out.mime, bytes: out.bytes }],
+    });
+    showToast(slot === 'cover' ? '封面已更新，记得点右上角保存' : '头像已更新，记得点右上角保存');
+  };
+
+  const coverButton = 'min-h-11 rounded-full bg-[rgba(20,24,33,0.80)] px-3.5 text-[12px] text-white backdrop-blur disabled:opacity-50';
 
   return (
     <div className="dsh-card p-3.5">
@@ -58,15 +89,15 @@ export default function ImageSlots({ pkg, onChange }: {
         ) : (
           <div className="flex h-full w-full items-center justify-center text-[12px] text-slate-400">还没有封面</div>
         )}
-        <button
-          type="button"
-          data-testid="upload-cover"
-          disabled={!canUpload}
-          onClick={() => coverRef.current?.click()}
-          className="absolute bottom-2 right-2 rounded-full bg-[rgba(20,24,33,0.72)] px-3.5 py-1.5 text-[12px] text-white backdrop-blur disabled:opacity-40"
-        >
-          {cover ? '更换封面' : '上传封面'}
-        </button>
+        <div className="absolute bottom-2 right-2 flex gap-1.5">
+          {cover && sniffImageMime(cover.bytes) && (
+            <button type="button" disabled={!canUpload} onClick={() => adjust('cover', cover)} className={coverButton}>调整封面</button>
+          )}
+          <button type="button" data-testid="upload-cover" disabled={!canUpload}
+            onClick={() => coverRef.current?.click()} className={coverButton}>
+            {cover ? '更换封面' : '上传封面'}
+          </button>
+        </div>
       </div>
 
       {/* 头像：小圆 */}
@@ -81,12 +112,16 @@ export default function ImageSlots({ pkg, onChange }: {
         <div className="min-w-0 flex-1 text-[11px] leading-relaxed text-slate-400">
           头像显示在聊天气泡旁边
         </div>
+        {avatarAsset && sniffImageMime(avatarAsset.bytes) && (
+          <button type="button" disabled={!canUpload} onClick={() => adjust('avatar', avatarAsset)}
+            className="dsh-chip min-h-11 shrink-0 text-[11px] disabled:opacity-40">调整头像</button>
+        )}
         <button
           type="button"
           data-testid="upload-avatar"
           disabled={!canUpload}
           onClick={() => avatarRef.current?.click()}
-          className="dsh-chip shrink-0 text-[11px] disabled:opacity-40"
+          className="dsh-chip min-h-11 shrink-0 text-[11px] disabled:opacity-40"
         >
           {avatarAsset ? '更换' : '上传'}
         </button>
@@ -117,8 +152,13 @@ export default function ImageSlots({ pkg, onChange }: {
 
       {!canUpload && (
         <div className="mt-2 text-[11px] text-slate-400">
-          登录后才能上传图片（已有的图片照常显示）。
+          登录后才能上传或调整图片（已有的图片照常显示）。
         </div>
+      )}
+      {pending && canUpload && (
+        <CardImageCrop key={requestId.current} bytes={pending.bytes} title={pending.slot === 'cover' ? '调整封面' : '调整头像'}
+          maxEdge={pending.slot === 'cover' ? COVER_MAX_EDGE : AVATAR_MAX_EDGE}
+          onCancel={() => setPending(null)} onApply={apply} />
       )}
     </div>
   );

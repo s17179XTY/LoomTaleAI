@@ -7,6 +7,7 @@
  * 2. **不接受 SVG**：SVG 可以带脚本，inline 渲染就等于把 XSS 请进来。
  * 3. **体积与边长上限**：挡解压炸弹与超大文件。
  */
+import { crc32 } from '../cards/crc32';
 
 export const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
 export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
@@ -15,9 +16,11 @@ export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
 export const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 /** 最长边上限（防解压炸弹） */
 export const IMAGE_MAX_EDGE = 4096;
-/** 压缩后的目标边长 */
-export const COVER_MAX_EDGE = 512;
-export const AVATAR_MAX_EDGE = 128;
+/** 1920×1920 以 RGBA 导出为 PNG，仍可容纳在卡包的 16 MiB 单文件上限内。 */
+export const COVER_MAX_EDGE = 1920;
+export const AVATAR_MAX_EDGE = 512;
+/** 同步上传限制的是 8 MiB 的加密 blob；为 IV、GCM 标签和格式头预留空间。 */
+const CARD_IMAGE_MAX_BYTES = 8 * 1024 * 1024 - 64;
 
 function ascii(bytes: Uint8Array, start: number, len: number): string {
   return String.fromCharCode(...Array.from(bytes.subarray(start, start + len)));
@@ -56,6 +59,118 @@ export interface CompressedImage {
   height: number;
 }
 
+export interface ImageFraming {
+  /** undefined = 原图比例。 */
+  aspect?: number;
+  zoom: number;
+  /** 0..1：从左/上到右/下的可移动范围。 */
+  x: number;
+  y: number;
+}
+
+export function getImageCrop(width: number, height: number, { aspect, zoom, x, y }: ImageFraming) {
+  const ratio = aspect ?? width / height;
+  const scale = Math.max(1, Math.min(3, zoom));
+  const cropWidth = (ratio < width / height ? height * ratio : width) / scale;
+  const cropHeight = (ratio > width / height ? width / ratio : height) / scale;
+  return {
+    x: (width - cropWidth) * Math.max(0, Math.min(1, x)),
+    y: (height - cropHeight) * Math.max(0, Math.min(1, y)),
+    width: cropWidth,
+    height: cropHeight,
+  };
+}
+
+export interface CardImageSource {
+  bytes: Uint8Array;
+  mime: AllowedImageMime;
+  image: HTMLImageElement;
+  release: () => void;
+}
+
+export async function openCardImage(bytes: Uint8Array): Promise<CardImageSource> {
+  const mime = assertUploadableImage(bytes);
+  const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime }));
+  const release = () => URL.revokeObjectURL(url);
+  try {
+    const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('图片解码失败，可能已损坏'));
+      img.src = url;
+    });
+    const { naturalWidth: width, naturalHeight: height } = image;
+    if (!width || !height || width > IMAGE_MAX_EDGE || height > IMAGE_MAX_EDGE) {
+      throw new Error(`图片尺寸无效或太大（${width}×${height}），最长边请压到 ${IMAGE_MAX_EDGE} 以内`);
+    }
+    return { bytes, mime, image, release };
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
+/** 只对由像素和显示参数组成的静态 PNG 直存，避免把 EXIF、文字等元数据带进分享卡。 */
+const PNG_PIXEL_CHUNKS = new Set(['IHDR', 'PLTE', 'IDAT', 'tRNS', 'cHRM', 'gAMA', 'sRGB', 'sBIT', 'pHYs', 'bKGD', 'IEND']);
+function isPixelOnlyPng(bytes: Uint8Array): boolean {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let hasData = false;
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const length = view.getUint32(offset);
+    const end = offset + 12 + length;
+    if (end > bytes.length) return false;
+    const chunk = ascii(bytes, offset + 4, 4);
+    if (!PNG_PIXEL_CHUNKS.has(chunk) || (offset === 8 && (chunk !== 'IHDR' || length !== 13)) ||
+        crc32(bytes.subarray(offset + 4, end - 4)) !== view.getUint32(end - 4)) return false;
+    if (chunk === 'IDAT') hasData = true;
+    if (chunk === 'IEND') return hasData && length === 0 && end === bytes.length;
+    offset = end;
+  }
+  return false;
+}
+
+/** 把预览里的同一块区域从原图取样，绝不把已丢失的像素用放大来补。 */
+export async function renderCardImage(
+  { bytes, mime, image }: CardImageSource, maxEdge: number, framing: ImageFraming,
+): Promise<CompressedImage> {
+  const { naturalWidth, naturalHeight } = image;
+  const crop = getImageCrop(naturalWidth, naturalHeight, framing);
+  if (crop.width === naturalWidth && crop.height === naturalHeight &&
+      Math.max(naturalWidth, naturalHeight) <= maxEdge && bytes.byteLength <= CARD_IMAGE_MAX_BYTES &&
+      mime === 'image/png' && isPixelOnlyPng(bytes)) {
+    return { bytes, mime, width: naturalWidth, height: naturalHeight };
+  }
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('当前浏览器无法处理图片');
+  const preferred = mime === 'image/gif' ? 'image/png' : mime;
+  const encoders = preferred === 'image/png' ? [preferred, 'image/webp'] : [preferred];
+  let scale = Math.min(1, maxEdge / Math.max(crop.width, crop.height));
+  try {
+    for (let attempt = 0; attempt < 3; attempt++, scale *= 0.72) {
+      const width = Math.max(1, Math.floor(crop.width * scale + 1e-8));
+      const height = Math.max(1, Math.floor(crop.height * scale + 1e-8));
+      canvas.width = width;
+      canvas.height = height;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, width, height);
+      for (const encoder of encoders) {
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, encoder, 0.95));
+        if (!blob || blob.size > CARD_IMAGE_MAX_BYTES) continue;
+        const encoded = new Uint8Array(await blob.arrayBuffer());
+        const encodedMime = sniffImageMime(encoded);
+        // 不支持 WebP 编码的浏览器可能回传 PNG；MIME 必须与字节一致。
+        if (encodedMime && encodedMime !== 'image/gif') return { bytes: encoded, mime: encodedMime, width, height };
+      }
+      if (width === 1 && height === 1) break;
+    }
+    throw new Error('无法处理这张图片或处理后仍过大，请换一张图片');
+  } finally {
+    canvas.width = canvas.height = 1;
+  }
+}
+
 function maxEdgeOf(bytes: Uint8Array, mime: AllowedImageMime): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime }));
@@ -73,7 +188,7 @@ function maxEdgeOf(bytes: Uint8Array, mime: AllowedImageMime): Promise<{ width: 
 }
 
 /**
- * 压到指定最长边再存（封面 512 / 头像 128）。
+ * 聊天发送图片压到指定最长边。卡片图片改走上面的裁切与保真流程。
  * 浏览器没有 canvas 能力时（例如测试环境）退化成「原样存」—— 体积已经在前面校验过了。
  */
 export async function compressImage(

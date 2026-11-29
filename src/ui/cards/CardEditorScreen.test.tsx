@@ -80,7 +80,7 @@ describe('卡片编辑器', () => {
     // 内置卡自带一张 cover.svg → 应该有 <img>，而且上传按钮是禁用的
     await waitFor(() => expect(screen.getByTestId('upload-cover').hasAttribute('disabled')).toBe(true));
     expect(screen.getByTestId('upload-avatar').hasAttribute('disabled')).toBe(true);
-    expect(screen.getByText(/登录后才能上传图片/)).toBeTruthy();
+    expect(screen.getByText(/登录后才能上传或调整图片/)).toBeTruthy();
     expect(document.querySelectorAll('img').length).toBeGreaterThan(0);
   });
 
