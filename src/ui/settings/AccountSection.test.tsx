@@ -28,10 +28,23 @@ beforeEach(async () => {
 const seams = { fetchImpl: undefined as unknown as typeof fetch, baseUrl: BASE, kdf: TEST_KDF };
 
 function renderSection() {
-  return render(<AccountSection seams={{ ...seams, fetchImpl: server }} />);
+  const rendered = render(<AccountSection seams={{ ...seams, fetchImpl: server }} />);
+  const register = screen.queryByRole('button', { name: '注册（需邀请码）' });
+  if (register?.getAttribute('aria-expanded') === 'false') fireEvent.click(register);
+  return rendered;
 }
 
 describe('AccountSection', () => {
+  it('初始只显示可选的云同步入口，点登录才展开密码表单', () => {
+    render(<AccountSection seams={{ ...seams, fetchImpl: server }} />);
+    expect(screen.getByText(/不登录也一样能玩/)).toBeTruthy();
+    expect(screen.queryByPlaceholderText('密码')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '登录' }));
+    expect(screen.getByPlaceholderText('密码')).toBeTruthy();
+    expect(screen.queryByPlaceholderText('邀请码')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '收起账号表单' }));
+    expect(screen.queryByPlaceholderText('密码')).toBeNull();
+  });
   it('未登录时提供注册与登录两个入口，并说明不登录也能玩', () => {
     renderSection();
     expect(screen.getByText('注册（需邀请码）')).toBeTruthy();

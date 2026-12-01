@@ -97,8 +97,9 @@ export default function CardEditorScreen({ cardId }: { cardId: string | null }) 
             key={s.key}
             type="button"
             onClick={() => setSection(s.key)}
+            aria-pressed={section === s.key}
             className={
-              'dsh-chip shrink-0 ' +
+              'dsh-chip min-h-11 shrink-0 justify-center ' +
               (section === s.key ? 'dsh-chip-active' : '')
             }
           >
@@ -107,7 +108,7 @@ export default function CardEditorScreen({ cardId }: { cardId: string | null }) 
         ))}
       </div>
 
-      <main className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
+      <main key={section} data-motion="popover" className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
         {section === 'basic' && (
           <>
             {/*

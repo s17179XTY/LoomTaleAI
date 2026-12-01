@@ -1,31 +1,46 @@
 import { db } from './db';
-import { assertUploadableImage, compressImage, IMAGE_MAX_BYTES, sniffImageMime, type AllowedImageMime } from './image';
+import {
+  IMAGE_MAX_BYTES, openCardImage, renderCardImage, sniffImageMime,
+  type AllowedImageMime, type CompressedImage, type ImageFraming,
+} from './image';
 import type { MessageRecord } from './types';
 
 export const CHAT_IMAGE_ASSET_PREFIX = 'msgimg_';
 export const MAX_CHAT_IMAGES = 4;
-const MAX_CHAT_IMAGE_BYTES = 2 * 1024 * 1024;
+export const CHAT_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+export const CHAT_IMAGE_MAX_EDGE = 1280;
 
 export interface ChatImage {
   mime: AllowedImageMime;
   bytes: ArrayBuffer;
 }
 
-export async function prepareChatImage(file: File): Promise<ChatImage> {
+/** 原图与取景只存在于发送前草稿；数据库和模型只接收渲染过的 bytes。 */
+export interface ChatImageDraft extends ChatImage {
+  original?: ArrayBuffer;
+  framing?: ImageFraming;
+}
+
+export function chatImageDraft(image: CompressedImage, original: ArrayBuffer, framing?: ImageFraming): ChatImageDraft {
+  return { mime: image.mime, bytes: new Uint8Array(image.bytes).buffer, original, framing };
+}
+
+export async function prepareChatImage(file: File): Promise<ChatImageDraft> {
   if (file.size > IMAGE_MAX_BYTES) throw new Error('单张原图不能超过 10 MB。');
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const mime = assertUploadableImage(bytes);
-  const image = await compressImage(bytes, mime, 1280, true);
-  const outputMime = sniffImageMime(image.bytes);
-  if (!outputMime || outputMime === 'image/gif') throw new Error('无法转换图片，请改用 PNG 或 JPEG。');
-  if (image.bytes.byteLength > MAX_CHAT_IMAGE_BYTES) throw new Error('处理后的图片超过 2 MB，请缩小图片或改用 JPEG。');
-  return { mime: outputMime, bytes: new Uint8Array(image.bytes).buffer };
+  const original = await file.arrayBuffer();
+  const source = await openCardImage(new Uint8Array(original));
+  try {
+    const image = await renderCardImage(source, CHAT_IMAGE_MAX_EDGE, { zoom: 1, x: 0.5, y: 0.5 }, CHAT_IMAGE_MAX_BYTES);
+    return chatImageDraft(image, original);
+  } finally {
+    source.release();
+  }
 }
 
 export function validateChatImages(images: readonly ChatImage[]): void {
   if (images.length > MAX_CHAT_IMAGES) throw new Error(`每条消息最多发送 ${MAX_CHAT_IMAGES} 张图片。`);
   for (const { mime, bytes } of images) {
-    if (bytes.byteLength > MAX_CHAT_IMAGE_BYTES || sniffImageMime(new Uint8Array(bytes)) !== mime) {
+    if (bytes.byteLength > CHAT_IMAGE_MAX_BYTES || sniffImageMime(new Uint8Array(bytes)) !== mime) {
       throw new Error('图片无效或超过 2 MB，请重新选择。');
     }
   }

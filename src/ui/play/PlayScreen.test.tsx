@@ -56,6 +56,16 @@ afterEach(async () => {
 });
 
 describe('游玩页', () => {
+  it('未配置模型时提供直达设置的入口，切换前可继续写草稿', async () => {
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    const chatId = useSession.getState().chatId!;
+    const box = screen.getByPlaceholderText('可先写草稿，配置模型后发送');
+    fireEvent.change(box, { target: { value: '继续保留的草稿' } });
+    fireEvent.click(screen.getByRole('button', { name: '尚未选择模型 · 去配置' }));
+    expect(window.location.hash).toBe('#/settings');
+    expect(useComposer.getState().texts[chatId]).toBe('继续保留的草稿');
+  });
   it('输入框左侧有图片选择入口，重开对话后能显示随讯息保存的图片', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
@@ -82,7 +92,7 @@ describe('游玩页', () => {
     });
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
-    fireEvent.change(screen.getByPlaceholderText('开始你的第一次 AI 聊天吧'), { target: { value: '继续剧情' } });
+    fireEvent.change(screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/), { target: { value: '继续剧情' } });
     fireEvent.click(screen.getByText('发送'));
     await waitFor(() => expect(useSession.getState().streaming).toBe(false));
     expect(screen.getByText('中断前的内容')).toBeTruthy();
@@ -100,7 +110,7 @@ describe('游玩页', () => {
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
     // 卡片打开时，互动页占满聊天框
     expect(document.querySelector('iframe')).toBeTruthy();
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     fireEvent.change(box, { target: { value: '你好' } });
     fireEvent.click(screen.getByText('发送'));
     await waitFor(() => expect(screen.getByText(/逼近一步/)).toBeTruthy());
@@ -109,7 +119,7 @@ describe('游玩页', () => {
   it('点选项会把选项文本作为下一轮输入发出', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     fireEvent.change(box, { target: { value: '你好' } });
     fireEvent.click(screen.getByText('发送'));
     await waitFor(() => expect(screen.getByText(/逼近一步/)).toBeTruthy());
@@ -122,7 +132,7 @@ describe('游玩页', () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
 
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     fireEvent.change(box, { target: { value: '你好' } });
     fireEvent.click(screen.getByText('发送'));
 
@@ -141,7 +151,7 @@ describe('游玩页', () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
 
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     fireEvent.change(box, { target: { value: '你好' } });
     fireEvent.click(screen.getByText('发送'));
     await waitFor(() => expect(useSession.getState().draft).toBe('已經吐出來的一段'));
@@ -163,7 +173,7 @@ describe('游玩页', () => {
 
     // 图标按钮在输入框和发送键中间
     await waitFor(() => expect(screen.getByTestId('context-button')).toBeTruthy());
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     const btn = screen.getByTestId('context-button');
     expect(box.compareDocumentPosition(btn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByTestId('context-button').textContent).toMatch(/^\d+$/);
@@ -186,7 +196,7 @@ describe('游玩页', () => {
   it('滚动浮钮：往下滚显示「回到底部」、往上滚换成「回到顶部」，到顶/到底淡出', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     fireEvent.change(box, { target: { value: '你好' } });
     fireEvent.click(screen.getByText('发送'));
     // 等真的有一则讯息落地（否则互动页还占着聊天区，找不到滚动容器）
@@ -225,7 +235,7 @@ describe('游玩页', () => {
   it('右上角 + 按钮新开一个对话', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     fireEvent.change(box, { target: { value: '你好' } });
     fireEvent.click(screen.getByText('发送'));
     await waitFor(() => expect(useSession.getState().messages.length).toBe(2));
@@ -240,12 +250,12 @@ describe('游玩页', () => {
   it('输入框草稿：切到别的页面（组件卸载）再回来还在', async () => {
     const first = render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
-    fireEvent.change(screen.getByPlaceholderText('开始你的第一次 AI 聊天吧'), { target: { value: '打到一半的话' } });
+    fireEvent.change(screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/), { target: { value: '打到一半的话' } });
     first.unmount();
 
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧') as HTMLTextAreaElement;
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/) as HTMLTextAreaElement;
     await waitFor(() => expect(box.value).toBe('打到一半的话'));
   });
 
@@ -266,7 +276,7 @@ describe('游玩页', () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
 
-    const box = screen.getByPlaceholderText('开始你的第一次 AI 聊天吧');
+    const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
     fireEvent.change(box, { target: { value: '你好' } });
     fireEvent.click(screen.getByText('发送'));
     await waitFor(() => expect(useSession.getState().streaming).toBe(true));

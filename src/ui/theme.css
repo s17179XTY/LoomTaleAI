@@ -1,0 +1,119 @@
+/* Classic host-only palette. The author-provided card iframe uses its own CSS. */
+:root {
+  --dsh-bg: #F3F6FB;
+  --dsh-desktop-bg: #E4ECF7;
+  --dsh-surface: #FFFFFF;
+  --dsh-panel: #EAF1FA;
+  --dsh-blue: #1761BC;
+  --dsh-blue-light: #1E68C4;
+  --dsh-blue-soft: #EAF1FA;
+  --dsh-ink: #182B43;
+  --dsh-ink-2: #53667D;
+  --dsh-action-ink: #FFFFFF;
+  --dsh-chat-user-top: #2669B6;
+  --dsh-chat-user-bottom: #205A9F;
+  --dsh-chat-user-ink: #FFFFFF;
+  --dsh-danger: #A92B3A;
+  --dsh-danger-bg: #FCEEF0;
+  --dsh-danger-border: #F1C2C9;
+  --dsh-danger-action: #AD2C3B;
+  --dsh-warn: #77470A;
+  --dsh-warn-bg: #FFF3DD;
+  --dsh-ready: #176B43;
+  --dsh-native-scheme: light;
+  --dsh-shadow-card: 0 2px 10px rgba(24, 43, 67, 0.06);
+  --dsh-shadow-float: 0 12px 34px rgba(24, 43, 67, 0.16);
+  --dsh-shadow-bubble: 0 4px 20px rgba(24, 43, 67, 0.08);
+  --dsh-shadow-user: 0 5px 18px rgba(32, 90, 159, 0.18);
+  --dsh-shadow-btn: 0 5px 15px rgba(23, 97, 188, 0.20);
+}
+
+:root[data-dsh-theme="dark"] {
+  --dsh-bg: #0D0D0D;
+  --dsh-desktop-bg: #080808;
+  --dsh-surface: #171717;
+  --dsh-panel: #242424;
+  --dsh-blue: #DADADA;
+  --dsh-blue-light: #F2F2F2;
+  --dsh-blue-soft: #292929;
+  --dsh-ink: #F3F3F3;
+  --dsh-ink-2: #B8B8B8;
+  --dsh-action-ink: #121212;
+  --dsh-chat-user-top: #343434;
+  --dsh-chat-user-bottom: #2A2A2A;
+  --dsh-chat-user-ink: #F5F5F5;
+  --dsh-danger: #FF9BAA;
+  --dsh-danger-bg: #3C2430;
+  --dsh-danger-border: #6F3948;
+  --dsh-danger-action: #AD2C3B;
+  --dsh-warn: #FFD092;
+  --dsh-warn-bg: #392E26;
+  --dsh-ready: #80DCB0;
+  --dsh-native-scheme: dark;
+  --dsh-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.16);
+  --dsh-shadow-float: 0 12px 34px rgba(0, 0, 0, 0.40);
+  --dsh-shadow-bubble: 0 4px 20px rgba(0, 0, 0, 0.22);
+  --dsh-shadow-user: 0 5px 18px rgba(0, 0, 0, 0.18);
+  --dsh-shadow-btn: 0 5px 16px rgba(0, 0, 0, 0.22);
+}
+
+/* Unillustrated card covers and fallback avatars follow the shell, not uploaded art. */
+:root[data-dsh-theme="dark"] .card-library-cover {
+  background: linear-gradient(145deg, #3A3A3A, #242424 64%, #191919);
+}
+:root[data-dsh-theme="dark"] .dsh-avatar {
+  box-shadow: 0 4px 12px rgb(0 0 0 / .32);
+}
+:root[data-dsh-theme="dark"] .dsh-shell [data-motion="toast"] {
+  background: rgb(26 26 26 / .94);
+}
+
+:root {
+  --dsh-input: var(--dsh-panel);
+  --dsh-line: color-mix(in srgb, var(--dsh-ink) 15%, transparent);
+  --dsh-line-strong: color-mix(in srgb, var(--dsh-ink) 24%, transparent);
+  --dsh-press: color-mix(in srgb, var(--dsh-ink) 9%, transparent);
+  --dsh-selected-line: color-mix(in srgb, var(--dsh-blue) 35%, transparent);
+  --dsh-top: color-mix(in srgb, var(--dsh-surface) 92%, transparent);
+  --dsh-bottom: color-mix(in srgb, var(--dsh-surface) 96%, transparent);
+}
+
+/*
+ * Existing utility classes on Classic screens, maintained in one host-scoped
+ * compatibility palette. Literal white foregrounds and dark scrims stay fixed
+ * for photo overlays and alerts, instead of inverting all black and white.
+ */
+.dsh-shell :where(.bg-white) { background-color: var(--dsh-surface); }
+.dsh-shell :where([class~="bg-white/80"]) { background-color: var(--dsh-top); }
+.dsh-shell :where(.bg-slate-100, [class~="bg-[#eef5ff]"]) { background-color: var(--dsh-panel); }
+.dsh-shell :where([class~="bg-black/[0.03]"], [class~="bg-black/5"]) { background-color: var(--dsh-panel); }
+.dsh-shell :where([class~="active:bg-black/5"]):active { background-color: var(--dsh-press); }
+.dsh-shell :where([class~="bg-black/10"], [class~="bg-black/15"], .bg-slate-400) { background-color: var(--dsh-line-strong); }
+.dsh-shell :where(.bg-red-50, [class~="bg-red-50/60"]) { background-color: var(--dsh-danger-bg); }
+.dsh-shell :where(.bg-red-500) { background-color: var(--dsh-danger-action); }
+.dsh-shell :where(.bg-amber-50) { background-color: var(--dsh-warn-bg); }
+.dsh-shell :where([class~="bg-[#0072E3]"], [class~="bg-[#0072e3]"]) { background-color: var(--dsh-blue); }
+.dsh-shell :where([class~="bg-[#0072E3]/5"]) { background-color: var(--dsh-blue-soft); }
+.dsh-shell :where([class~="bg-[#34c759]"]) { background-color: var(--dsh-ready); }
+.dsh-shell :where(button[aria-pressed="true"] > span.bg-white.absolute) { background-color: var(--dsh-action-ink); }
+.dsh-shell :where(button[aria-pressed="false"] > span.bg-white.absolute) { background-color: var(--dsh-ink-2); }
+.dsh-shell :where([class~="border-black/5"], [class~="border-black/10"], [class~="border-black/15"]) { border-color: var(--dsh-line); }
+.dsh-shell :where(.border-red-100) { border-color: var(--dsh-danger-border); }
+.dsh-shell :where([class~="border-[#0072E3]"]) { border-color: var(--dsh-blue); }
+.dsh-shell :where([class~="focus:border-[#0072E3]"], [class~="focus:border-[#0072e3]"]):focus { border-color: var(--dsh-blue); }
+.dsh-shell :where([class~="ring-black/10"]) { --tw-ring-color: var(--dsh-line); }
+.dsh-shell :where(.accent-blue-600) { accent-color: var(--dsh-blue); }
+.dsh-shell :where(.text-slate-400, .text-slate-500, .text-slate-600) { color: var(--dsh-ink-2); }
+.dsh-shell :where(.text-slate-700, .text-slate-800) { color: var(--dsh-ink); }
+.dsh-shell :where(.text-red-400, .text-red-500, .text-red-600, .text-red-700) { color: var(--dsh-danger); }
+.dsh-shell :where(.text-amber-700, .text-amber-800) { color: var(--dsh-warn); }
+.dsh-shell :where([class~="text-[#0072E3]"], [class~="text-[#0072e3]"], [class~="text-[#2b6cb0]"]) { color: var(--dsh-blue); }
+.dsh-shell :where([class~="text-[#34c759]"]) { color: var(--dsh-ready); }
+.dsh-shell :where(input, textarea, select, dialog) { color-scheme: var(--dsh-native-scheme); }
+.dsh-shell :where(input, textarea)::placeholder { color: var(--dsh-ink-2); opacity: 1; }
+.dsh-shell :where(input, textarea)[class~="bg-white"] { background-color: var(--dsh-input); }
+.dsh-shell :where(select)[class~="bg-white"] { background-color: var(--dsh-input); }
+.dsh-shell :where(button, a[href], input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--dsh-blue);
+  outline-offset: 2px;
+}

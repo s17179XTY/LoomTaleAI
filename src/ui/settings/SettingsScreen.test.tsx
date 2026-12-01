@@ -24,6 +24,13 @@ beforeEach(async () => {
 });
 
 describe('设置页', () => {
+  it('先显示模型接入和外观，云同步为后置可选项', () => {
+    render(<SettingsScreen />);
+    const headings = screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent);
+    expect(headings.slice(0, 3)).toEqual(['模型接入', '外观', '账号']);
+    expect(screen.getByRole('button', { name: '深色' })).toBeTruthy();
+    expect(screen.queryByPlaceholderText('密码')).toBeNull();
+  });
   it('添加服务商 → 新增模型配置 → 设为当前', async () => {
     render(<SettingsScreen />);
     await waitFor(() => expect(screen.getByText('模型接入')).toBeTruthy());

@@ -13,7 +13,7 @@ export interface MessageActions {
 }
 
 export default function MessageBubble({
-  role, raw, onOption, showOptions, streaming, rules, actions, avatarText, avatarUrl, imageAssetIds,
+  role, raw, onOption, showOptions, streaming, rules, actions, avatarText, avatarUrl, imageAssetIds, animateIn,
 }: {
   role: 'user' | 'assistant';
   raw: string;
@@ -21,6 +21,7 @@ export default function MessageBubble({
   onOption: (text: string) => void;
   showOptions: boolean;
   streaming?: boolean;
+  animateIn?: boolean;
   rules?: RegexRule[];
   actions?: MessageActions;
   avatarText?: string;
@@ -32,7 +33,7 @@ export default function MessageBubble({
 
   if (role === 'user') {
     return (
-      <div className="flex items-end justify-end gap-2 px-3 py-2">
+      <div data-motion={animateIn ? 'message' : undefined} className="flex items-end justify-end gap-2 px-3 py-2">
         <div className="flex max-w-[78%] flex-col items-end">
           <button
             type="button"
@@ -47,7 +48,7 @@ export default function MessageBubble({
             ) : raw}
           </button>
           {showActions && (
-            <div className="mt-1.5 flex gap-3 text-[11px] text-slate-400">
+            <div data-motion="popover" className="mt-1.5 flex gap-3 text-[11px] text-slate-400">
               {raw && actions?.onCopy && <button type="button" onClick={actions.onCopy}>复制</button>}
               {actions?.onBranch && <button type="button" onClick={actions.onBranch}>从这里重开</button>}
               {actions?.onDelete && <button type="button" className="text-red-400" onClick={actions.onDelete}>删除</button>}
@@ -60,7 +61,7 @@ export default function MessageBubble({
   }
 
   return (
-    <div className="flex items-start gap-2 px-3 py-2">
+    <div data-motion={animateIn ? 'message' : undefined} className="flex items-start gap-2 px-3 py-2">
       <div className="dsh-avatar overflow-hidden">
         {avatarUrl ? <img src={avatarUrl} alt="" className="h-full w-full object-cover" /> : (avatarText || 'AI')}
       </div>
@@ -102,7 +103,7 @@ export default function MessageBubble({
             }
             return <span key={i} className="block" dangerouslySetInnerHTML={{ __html: b.html }} />;
           })}
-          {streaming && <span className="ml-0.5 inline-block h-4 w-[2px] animate-pulse rounded-full bg-[#0072e3] align-middle" />}
+          {streaming && <span aria-hidden="true" className="dsh-stream-cursor ml-0.5 inline-block h-4 w-[2px] rounded-full align-middle" />}
         </div>
 
         {result.skippedRegexRules > 0 && !streaming && (
@@ -112,7 +113,7 @@ export default function MessageBubble({
         )}
 
         {showActions && !streaming && (
-          <div className="mt-1.5 flex gap-3 pl-1 text-[11px] text-slate-400">
+          <div data-motion="popover" className="mt-1.5 flex gap-3 pl-1 text-[11px] text-slate-400">
             {actions?.onCopy && <button type="button" onClick={actions.onCopy}>复制</button>}
             {actions?.onRegenerate && <button type="button" onClick={actions.onRegenerate}>重新生成</button>}
             {actions?.onBranch && <button type="button" onClick={actions.onBranch}>从这里重开</button>}

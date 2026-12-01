@@ -31,7 +31,7 @@ export default function CardPagePanel({ html, title, onExit }: {
   }, [showToast]);
 
   return (
-    <section className="flex h-full min-h-0 flex-col">
+    <section data-motion="popover" className="flex h-full min-h-0 flex-col">
       <div className="dsh-header flex shrink-0 items-center gap-2 px-4 py-2.5">
         <span className="text-[13px]">📕</span>
         <span className="flex-1 truncate text-[13px] font-semibold text-slate-700">{title}</span>

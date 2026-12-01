@@ -37,7 +37,13 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
   const pendingChoice = useSync((s) => s.pendingChoice);
   const refresh = useSync((s) => s.refresh);
 
-  const [mode, setMode] = useState<'login' | 'register'>('register');
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [authOpen, setAuthOpen] = useState(false);
+
+  const openAuth = (next: 'login' | 'register') => {
+    setMode(next);
+    setAuthOpen(true);
+  };
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -87,14 +93,17 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
       const out = await useSync.getState().register({ username: name, password, inviteCode, ...seams });
       setRecoverySaved(false);
       setRecoveryCode(out.recoveryCode);
+      setAuthOpen(false);
       setPassword('');
       setConfirm('');
+      setInviteCode('');
     });
   };
 
   const onLogin = async () => {
     await run(async () => {
       await useSync.getState().login({ username: name, password, ...seams });
+      setAuthOpen(false);
       setPassword('');
     });
   };
@@ -148,6 +157,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
       setForgotCode('');
       setForgotPw('');
       setForgotMode(false);
+      setAuthOpen(false);
       setRecoverySaved(false);
       setRecoveryCode(out.recoveryCode);
     });
@@ -158,8 +168,8 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
    * 若把對話框寫在未登入分支裡，使用者**永遠看不到恢復碼**——那等於永久失去救回資料的唯一方法。
    */
   const recoveryDialog = recoveryCode ? (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/40 px-6">
-      <div className="w-full rounded-2xl bg-white p-4">
+    <div data-motion="backdrop" className="fixed inset-0 z-30 flex items-center justify-center bg-black/40 px-6">
+      <div data-motion="panel" className="w-full rounded-2xl bg-white p-4">
         <div className="mb-2 text-[14px] font-semibold text-slate-800">请抄下恢复码</div>
         <div className="mb-2 text-[12px] text-slate-500">
           忘记密码时，它是唯一能救回云端数据的办法。服务器不保存它，我们也救不了没抄的人。关闭后不会再显示。
@@ -339,7 +349,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
                 <button
                   type="button"
                   className="mt-2 w-full rounded-full border py-2 text-[12px]"
-                  style={{ borderColor: 'rgba(239,68,68,0.28)', color: '#ef4444' }}
+                  style={{ borderColor: 'var(--dsh-danger-border)', color: 'var(--dsh-danger)' }}
                   onClick={() => { setDeleteOpen(true); setLocalError(null); }}
                 >
                   删除账号与云端数据
@@ -365,7 +375,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
             </div>
             <input className={inputClass} type="password" placeholder="输入密码解锁" value={password}
               onChange={(e) => setPassword(e.target.value)} />
-            {(localError || message) && <div className="text-[12px] text-red-500">{localError ?? message}</div>}
+            {(localError || message) && <div role="alert" data-motion="status" className="text-[12px] text-red-500">{localError ?? message}</div>}
             <div className="flex gap-2">
               <button type="button" disabled={busy} className="dsh-btn flex-1 py-2.5 text-[13px]"
                 onClick={() => void onUnlock()}>{busy ? '解锁中…' : '解锁'}</button>
@@ -388,7 +398,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
             登录后可在多台设备之间同步（云端只有密文）。不登录也一样能玩，数据留在本机。
           </div>
 
-          {(localError || message) && <div className="text-[12px] text-red-500">{localError ?? message}</div>}
+          {(localError || message) && <div role="alert" data-motion="status" className="text-[12px] text-red-500">{localError ?? message}</div>}
 
           {backendMissing && !forgotMode && (
             <div className="rounded-xl bg-amber-50 px-3 py-2 text-[12px] text-amber-700">
@@ -396,60 +406,78 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
             </div>
           )}
 
-          {forgotMode ? (
-            <>
-              <div className="rounded-xl bg-black/5 px-3 py-2 text-[12px] text-slate-600">
-                输入账号名与恢复码，并用新密码重新包一份解密密钥。没有恢复码就无法救回云端数据（本机数据不受影响）。
-              </div>
-              <input className={inputClass} placeholder="账号名（小写字母、数字、- 和 _）" value={name}
-                onChange={(e) => setName(e.target.value)} />
-              <input className={inputClass} placeholder="恢复码（可含 - 与空格）" value={forgotCode}
-                onChange={(e) => setForgotCode(e.target.value)} />
-              <input className={inputClass} type="password" placeholder="新密码（至少 6 位）" value={forgotPw}
-                onChange={(e) => setForgotPw(e.target.value)} />
-              <div className="flex gap-2">
-                <button type="button" disabled={busy || backendMissing} className="dsh-btn flex-1 py-2.5 text-[13px]"
-                  onClick={() => void onRecover()}>
-                  {busy ? '处理中…' : '用恢复码救回'}
-                </button>
-                <button type="button" className="rounded-xl border border-black/10 px-4 py-2 text-[13px] text-slate-500"
-                  onClick={() => { setForgotMode(false); setLocalError(null); }}>
-                  返回登录
-                </button>
-              </div>
-            </>
+          {!authOpen ? (
+            <div className="flex flex-wrap gap-2">
+              <button type="button" aria-expanded={false} className="dsh-chip dsh-chip-active min-h-11"
+                onClick={() => openAuth('login')}>登录</button>
+              <button type="button" aria-expanded={false} className="dsh-chip min-h-11"
+                onClick={() => openAuth('register')}>注册（需邀请码）</button>
+            </div>
           ) : (
-            <>
-              <div className="flex gap-2">
-                <button type="button" className={mode === 'register' ? 'dsh-chip dsh-chip-active flex-1 py-2' : 'dsh-chip flex-1 py-2'}
-                  onClick={() => setMode('register')}>注册（需邀请码）</button>
-                <button type="button" className={mode === 'login' ? 'dsh-chip dsh-chip-active flex-1 py-2' : 'dsh-chip flex-1 py-2'}
-                  onClick={() => setMode('login')}>登录</button>
+            <div data-motion="popover" className="space-y-2.5">
+              <div className="flex justify-end">
+                <button type="button" disabled={busy} className="dsh-chip min-h-10"
+                  onClick={() => {
+                    setAuthOpen(false); setForgotMode(false); setLocalError(null);
+                    setPassword(''); setConfirm(''); setInviteCode(''); setForgotCode(''); setForgotPw('');
+                  }}>收起账号表单</button>
               </div>
+              {forgotMode ? (
+              <>
+                <div className="rounded-xl bg-black/5 px-3 py-2 text-[12px] text-slate-600">
+                  输入账号名与恢复码，并用新密码重新包一份解密密钥。没有恢复码就无法救回云端数据（本机数据不受影响）。
+                </div>
+                <input className={inputClass} placeholder="账号名（小写字母、数字、- 和 _）" value={name}
+                  onChange={(e) => setName(e.target.value)} />
+                <input className={inputClass} placeholder="恢复码（可含 - 与空格）" value={forgotCode}
+                  onChange={(e) => setForgotCode(e.target.value)} />
+                <input className={inputClass} type="password" placeholder="新密码（至少 6 位）" value={forgotPw}
+                  onChange={(e) => setForgotPw(e.target.value)} />
+                <div className="flex gap-2">
+                  <button type="button" disabled={busy || backendMissing} className="dsh-btn flex-1 py-2.5 text-[13px]"
+                    onClick={() => void onRecover()}>
+                    {busy ? '处理中…' : '用恢复码救回'}
+                  </button>
+                  <button type="button" className="rounded-xl border border-black/10 px-4 py-2 text-[13px] text-slate-500"
+                    onClick={() => { setForgotMode(false); setLocalError(null); }}>
+                    返回登录
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex gap-2">
+                  <button type="button" className={mode === 'register' ? 'dsh-chip dsh-chip-active flex-1 py-2' : 'dsh-chip flex-1 py-2'}
+                    onClick={() => setMode('register')}>注册（需邀请码）</button>
+                  <button type="button" className={mode === 'login' ? 'dsh-chip dsh-chip-active flex-1 py-2' : 'dsh-chip flex-1 py-2'}
+                    onClick={() => setMode('login')}>登录</button>
+                </div>
 
-              <input className={inputClass} placeholder="账号名（小写字母、数字、- 和 _）" value={name}
-                onChange={(e) => setName(e.target.value)} />
-              <input className={inputClass} type="password" placeholder="密码" value={password}
-                onChange={(e) => setPassword(e.target.value)} />
+                <input className={inputClass} placeholder="账号名（小写字母、数字、- 和 _）" value={name}
+                  onChange={(e) => setName(e.target.value)} />
+                <input className={inputClass} type="password" placeholder="密码" value={password}
+                  onChange={(e) => setPassword(e.target.value)} />
 
-              {mode === 'register' && (
-                <>
-                  <input className={inputClass} type="password" placeholder="再输一次密码" value={confirm}
-                    onChange={(e) => setConfirm(e.target.value)} />
-                  <input className={inputClass} placeholder="邀请码" value={inviteCode}
-                    onChange={(e) => setInviteCode(e.target.value)} />
-                </>
+                {mode === 'register' && (
+                  <>
+                    <input className={inputClass} type="password" placeholder="再输一次密码" value={confirm}
+                      onChange={(e) => setConfirm(e.target.value)} />
+                    <input className={inputClass} placeholder="邀请码" value={inviteCode}
+                      onChange={(e) => setInviteCode(e.target.value)} />
+                  </>
+                )}
+
+                <button type="button" disabled={busy || backendMissing} className="dsh-btn w-full py-2.5 text-[13px]"
+                  onClick={() => void (mode === 'register' ? onRegister() : onLogin())}>
+                  {busy ? '处理中…' : mode === 'register' ? '注册并开始同步' : '登录并同步'}
+                </button>
+                <button type="button" className="w-full text-[12px] text-slate-400 underline"
+                  onClick={() => { setForgotMode(true); setLocalError(null); }}>
+                  忘记密码？用恢复码救回
+                </button>
+              </>
               )}
-
-              <button type="button" disabled={busy || backendMissing} className="dsh-btn w-full py-2.5 text-[13px]"
-                onClick={() => void (mode === 'register' ? onRegister() : onLogin())}>
-                {busy ? '处理中…' : mode === 'register' ? '注册并开始同步' : '登录并同步'}
-              </button>
-              <button type="button" className="w-full text-[12px] text-slate-400 underline"
-                onClick={() => { setForgotMode(true); setLocalError(null); }}>
-                忘记密码？用恢复码救回
-              </button>
-            </>
+            </div>
           )}
         </div>
       </section>

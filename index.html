@@ -4,7 +4,17 @@
     <meta charset="UTF-8" />
     <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; img-src data: blob:" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#F3F6FB" />
+    <script id="dsh-theme-init">
+      // Keep the storage key and status-bar colors aligned with src/state/useTheme.ts.
+      (() => {
+        let mode;
+        try { mode = localStorage.getItem('loomtale.classic.theme'); } catch {}
+        const dark = mode === 'dark' || (mode !== 'light' && globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.dshTheme = dark ? 'dark' : 'light';
+        document.querySelector('meta[name="theme-color"]').content = dark ? '#0D0D0D' : '#F3F6FB';
+      })();
+    </script>
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <link rel="manifest" href="/manifest.webmanifest" />

@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import cssText from '../index.css?inline';
 import cardList from './cards/CardListScreen.tsx?raw';
+import cardListCss from './cards/cardList.css?raw';
 
 const sources = import.meta.glob('../**/*.tsx', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
 
@@ -55,6 +56,9 @@ describe('手机端布局约束', () => {
   });
 
   it('卡片页的计数药丸不收缩、不换行', () => {
-    expect(cardList).toMatch(/<span className="dsh-chip shrink-0 whitespace-nowrap">共 \{cards.length\} 张<\/span>/);
+    expect(cardList).toMatch(/<span className="card-library-count" aria-live="polite"/);
+    const count = /\.card-library-count\s*\{([^}]*)\}/.exec(cardListCss)?.[1] ?? '';
+    expect(count).toMatch(/flex-shrink:\s*0/);
+    expect(count).toMatch(/white-space:\s*nowrap/);
   });
 });

@@ -6,6 +6,8 @@ import SettingsScreen from './settings/SettingsScreen';
 import { useNav } from '../state/useNav';
 import { useSetting } from '../state/useSetting';
 import { useSync } from '../state/useSync';
+import { useBindTheme } from '../state/useTheme';
+import './motion.css';
 
 const TABS: { key: 'cards' | 'play' | 'settings'; label: string; icon: string }[] = [
   { key: 'cards', label: '卡片', icon: '📚' },
@@ -21,6 +23,7 @@ export default function AppShell() {
   const toast = useNav((s) => s.toast);
   const refreshSync = useSync((s) => s.refresh);
   const [fontScale] = useSetting('fontScale', '16');
+  useBindTheme();
 
   /**
    * 啟動時就跑一次登入狀態檢查。
@@ -41,7 +44,7 @@ export default function AppShell() {
 
   return (
     <div className="dsh-shell">
-      <div className="min-h-0 flex-1">
+      <div key={editorOpen ? 'editor' : tab} data-motion="page" className="min-h-0 flex-1">
         {editorOpen ? (
           <CardEditorScreen cardId={editingCardId} />
         ) : tab === 'cards' ? (
@@ -54,7 +57,7 @@ export default function AppShell() {
       </div>
 
       {toast && (
-        <div className="dsh-float pointer-events-none absolute left-1/2 top-6 z-50 -translate-x-1/2 rounded-full bg-[rgba(20,24,33,0.88)] px-4 py-2 text-[12px] text-white backdrop-blur">
+        <div key={toast} data-motion="toast" className="dsh-float pointer-events-none absolute left-1/2 top-6 z-50 -translate-x-1/2 rounded-full bg-[rgba(20,24,33,0.88)] px-4 py-2 text-[12px] text-white backdrop-blur">
           {toast}
         </div>
       )}
@@ -64,6 +67,7 @@ export default function AppShell() {
           <button
             key={t.key}
             type="button"
+            aria-current={tabActive(t.key) ? 'page' : undefined}
             onClick={() => setTab(t.key)}
             className={
               // 注意：.dsh-chip 自带 padding，Tailwind 的 py-* 会被它盖掉 —— 用 min-h 控制高度才有效
@@ -71,7 +75,7 @@ export default function AppShell() {
               (tabActive(t.key) ? 'dsh-chip-active' : '')
             }
           >
-            <span className="text-[17px] leading-none">{t.icon}</span>
+            <span aria-hidden="true" className="text-[17px] leading-none">{t.icon}</span>
             <span className="text-[11px] leading-none">{t.label}</span>
           </button>
         ))}

@@ -8,7 +8,7 @@ import type { CardPackage } from '../../core/cards/package';
 import { useSync } from '../../state/useSync';
 import { useNav } from '../../state/useNav';
 import { findCardAsset } from './cardAssets';
-import CardImageCrop from './CardImageCrop';
+import ImageCrop from '../components/ImageCrop';
 
 type ImageSlot = 'cover' | 'avatar';
 const SLOT_PATHS: Record<ImageSlot, string> = { cover: 'assets/cover.png', avatar: 'assets/avatar.png' };
@@ -80,7 +80,10 @@ export default function ImageSlots({ pkg, onChange }: {
 
   return (
     <div className="dsh-card p-3.5">
-      <div className="mb-2.5 text-[12px] text-slate-500">卡片图片</div>
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-1.5 text-[12px] text-slate-500">
+        <span>卡片图片</span>
+        {!canUpload && <span id="image-account-note" className="text-[12px] text-[var(--dsh-ink-2)]">登录后才能上传或调整图片</span>}
+      </div>
 
       {/* 封面：整行的大图，像一张卡 */}
       <div className="relative overflow-hidden rounded-2xl bg-black/5" style={{ aspectRatio: '16 / 10' }}>
@@ -94,6 +97,7 @@ export default function ImageSlots({ pkg, onChange }: {
             <button type="button" disabled={!canUpload} onClick={() => adjust('cover', cover)} className={coverButton}>调整封面</button>
           )}
           <button type="button" data-testid="upload-cover" disabled={!canUpload}
+            aria-describedby={!canUpload ? 'image-account-note' : undefined}
             onClick={() => coverRef.current?.click()} className={coverButton}>
             {cover ? '更换封面' : '上传封面'}
           </button>
@@ -120,6 +124,7 @@ export default function ImageSlots({ pkg, onChange }: {
           type="button"
           data-testid="upload-avatar"
           disabled={!canUpload}
+          aria-describedby={!canUpload ? 'image-account-note' : undefined}
           onClick={() => avatarRef.current?.click()}
           className="dsh-chip min-h-11 shrink-0 text-[11px] disabled:opacity-40"
         >
@@ -150,13 +155,8 @@ export default function ImageSlots({ pkg, onChange }: {
         }}
       />
 
-      {!canUpload && (
-        <div className="mt-2 text-[11px] text-slate-400">
-          登录后才能上传或调整图片（已有的图片照常显示）。
-        </div>
-      )}
       {pending && canUpload && (
-        <CardImageCrop key={requestId.current} bytes={pending.bytes} title={pending.slot === 'cover' ? '调整封面' : '调整头像'}
+        <ImageCrop key={requestId.current} bytes={pending.bytes} title={pending.slot === 'cover' ? '调整封面' : '调整头像'}
           maxEdge={pending.slot === 'cover' ? COVER_MAX_EDGE : AVATAR_MAX_EDGE}
           onCancel={() => setPending(null)} onApply={apply} />
       )}

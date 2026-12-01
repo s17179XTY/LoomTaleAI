@@ -21,6 +21,11 @@ import AccountSection from './AccountSection';
 import { resetSyncMemory, useSync } from '../../state/useSync';
 import { useComposer } from '../../state/useComposer';
 import ModSection from './ModSection';
+import { useTheme, type ThemeMode } from '../../state/useTheme';
+
+const THEME_CHOICES: { value: ThemeMode; label: string }[] = [
+  { value: 'system', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' },
+];
 
 const inputClass = 'w-full rounded-xl border border-black/10 bg-white px-3 py-2 text-[13px] outline-none focus:border-[#0072E3]';
 
@@ -86,6 +91,7 @@ export default function SettingsScreen() {
   const reloadSession = useSession((s) => s.reload);
   const refreshModelLabel = useSession((s) => s.refreshModelLabel);
   const [fontScale, setFontScale] = useSetting('fontScale', '16');
+  const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const [globalRules, setGlobalRules] = useState<RegexScriptRecord[]>([]);
   const backupRef = useRef<HTMLInputElement>(null);
   const [chatsCount, setChatsCount] = useState(0);
@@ -397,18 +403,23 @@ export default function SettingsScreen() {
       </header>
 
       <main className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
-        <AccountSection />
-
-        <ModSection />
-
-        <section>
-          <div className="mb-2 flex items-center justify-between">
-            <h2 className="text-[13px] font-semibold text-slate-600">模型接入</h2>
-            <button type="button" className="text-[12px] text-[#0072E3]"
+        <section aria-labelledby="settings-model-heading">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h2 id="settings-model-heading" className="text-[15px] font-semibold text-slate-800">模型接入</h2>
+            <button type="button" className="dsh-chip dsh-chip-active min-h-11 shrink-0"
               onClick={() => { setForm({ ...emptyProviderForm }); setTestMsg(null); }}>
               + 添加服务商
             </button>
           </div>
+
+          {providers.length === 0 && !form && (
+            <div className="dsh-card mb-2 p-3.5">
+              <p className="text-[13px] font-medium text-[var(--dsh-ink)]">还没有配置模型服务</p>
+              <p className="mt-1 text-[12px] leading-relaxed text-[var(--dsh-ink-2)]">
+                先添加服务商，再新增模型配置并设为当前。不需要注册云同步账号。
+              </p>
+            </div>
+          )}
 
           {providers.map((p) => (
             <div key={p.id} className="dsh-card mb-2 p-3.5">
@@ -638,6 +649,52 @@ export default function SettingsScreen() {
           )}
         </section>
 
+        <section aria-labelledby="settings-appearance-heading">
+          <h2 id="settings-appearance-heading" className="mb-2 text-[15px] font-semibold text-slate-800">外观</h2>
+          <div className="dsh-card p-3.5">
+            <div role="group" aria-label="配色主题" className="mb-4 border-b border-[var(--dsh-line)] pb-3.5">
+              <div className="mb-2 text-[12px] font-medium text-[var(--dsh-ink)]">配色主题</div>
+              <div className="grid grid-cols-3 gap-2">
+                {THEME_CHOICES.map(({ value, label }) => (
+                  <button key={value} type="button" aria-pressed={themeMode === value}
+                    className={'dsh-chip min-h-11 justify-center whitespace-nowrap px-2 ' + (themeMode === value ? 'dsh-chip-active' : '')}
+                    onClick={() => setThemeMode(value)}>{label}</button>
+                ))}
+              </div>
+            </div>
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[12px] text-slate-500">正文字号</span>
+              <span className="text-[11px] text-slate-400">{fontScale}px</span>
+            </div>
+            <div className="flex items-center justify-center gap-2">
+              {[['14', '小'], ['16', '中'], ['18', '大'], ['20', '特大']].map(([v, label]) => {
+                const active = fontScale === v;
+                return (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => setFontScale(v)}
+                    style={{ fontSize: active ? '15px' : '11px' }}
+                    className={
+                      'transition-all duration-150 ' +
+                      (active ? 'dsh-btn px-5 py-2.5 font-semibold' : 'dsh-chip px-3 py-1.5 opacity-70')
+                    }
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-3 rounded-xl bg-black/[0.03] px-3 py-2 text-slate-600" style={{ fontSize: (Number(fontScale) || 16) + 'px' }}>
+              预览：她抬头看了你一眼，走廊尽头的风吹得窗户轻轻响了一声。
+            </div>
+          </div>
+        </section>
+
+        <AccountSection />
+
+        <ModSection />
+
         <section>
           <h2 className="mb-2 text-[13px] font-semibold text-slate-600">上下文与记忆（对所有卡片生效）</h2>
           <div className="space-y-2 rounded-2xl border border-black/10 bg-white p-3">
@@ -763,38 +820,6 @@ export default function SettingsScreen() {
         </section>
 
         <section>
-          <h2 className="mb-2 text-[13px] font-semibold text-slate-600">阅读设置</h2>
-          <div className="dsh-card p-3.5">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[12px] text-slate-500">正文字号</span>
-              <span className="text-[11px] text-slate-400">{fontScale}px</span>
-            </div>
-            <div className="flex items-center justify-center gap-2">
-              {[['14', '小'], ['16', '中'], ['18', '大'], ['20', '特大']].map(([v, label]) => {
-                const active = fontScale === v;
-                return (
-                  <button
-                    key={v}
-                    type="button"
-                    onClick={() => setFontScale(v)}
-                    style={{ fontSize: active ? '15px' : '11px' }}
-                    className={
-                      'transition-all duration-150 ' +
-                      (active ? 'dsh-btn px-5 py-2.5 font-semibold' : 'dsh-chip px-3 py-1.5 opacity-70')
-                    }
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mt-3 rounded-xl bg-black/[0.03] px-3 py-2 text-slate-600" style={{ fontSize: (Number(fontScale) || 16) + 'px' }}>
-              预览：她抬头看了你一眼，走廊尽头的风吹得窗户轻轻响了一声。
-            </div>
-          </div>
-        </section>
-
-        <section>
           <div className="mb-2 flex items-center justify-between">
             <h2 className="text-[13px] font-semibold text-slate-600">全局正则脚本</h2>
             <button type="button" className="text-[12px] text-[#0072E3]" onClick={() => void addGlobalRule()}>
@@ -904,7 +929,7 @@ export default function SettingsScreen() {
             </div>
             <button type="button" onClick={() => void onClearLocal()}
               className="w-full rounded-full border py-2.5 text-[13px]"
-              style={{ borderColor: 'rgba(239,68,68,0.28)', color: '#ef4444' }}>
+              style={{ borderColor: 'var(--dsh-danger-border)', color: 'var(--dsh-danger)' }}>
               清空本机所有数据
             </button>
             <div className="text-[11px] text-slate-400">

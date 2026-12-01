@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import {
   getImageCrop, openCardImage, renderCardImage,
-  type CardImageSource, type CompressedImage,
+  type CardImageSource, type CompressedImage, type ImageFraming,
 } from '../../core/storage/image';
 
 const RATIOS = {
@@ -12,20 +12,28 @@ const RATIOS = {
 };
 const clamp = (value: number) => Math.max(0, Math.min(1, value));
 
-/** 打开时只读原图，点击「应用」后才写回卡片草稿。 */
-export default function CardImageCrop({ bytes, title, maxEdge, onApply, onCancel }: {
+const CENTER = { x: 0.5, y: 0.5 };
+
+function ratioKey(aspect?: number) {
+  return (Object.keys(RATIOS) as Array<keyof typeof RATIOS>).find((key) => RATIOS[key].ratio === aspect) ?? 'original';
+}
+
+/** 打开时只读原图，点击「应用」后调用者才写回自己的草稿。 */
+export default function ImageCrop({ bytes, title, maxEdge, maxBytes, initialFraming, onApply, onCancel }: {
   bytes: Uint8Array;
   title: string;
   maxEdge: number;
-  onApply: (image: CompressedImage) => void;
+  maxBytes?: number;
+  initialFraming?: ImageFraming;
+  onApply: (image: CompressedImage, framing: ImageFraming) => void;
   onCancel: () => void;
 }) {
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [source, setSource] = useState<CardImageSource | null>(null);
-  const [ratio, setRatio] = useState<keyof typeof RATIOS>('original');
-  const [zoom, setZoom] = useState(1);
-  const [offset, setOffset] = useState({ x: 0.5, y: 0.5 });
+  const [ratio, setRatio] = useState(() => ratioKey(initialFraming?.aspect));
+  const [zoom, setZoom] = useState(initialFraming?.zoom ?? 1);
+  const [offset, setOffset] = useState(() => initialFraming ? { x: initialFraming.x, y: initialFraming.y } : CENTER);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const active = useRef(false);
@@ -63,8 +71,8 @@ export default function CardImageCrop({ bytes, title, maxEdge, onApply, onCancel
     setBusy(true);
     setError('');
     try {
-      const output = await renderCardImage(source, maxEdge, framing);
-      if (active.current) onApply(output);
+      const output = await renderCardImage(source, maxEdge, framing, maxBytes);
+      if (active.current) onApply(output, framing);
     } catch (err) {
       if (!active.current) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -76,6 +84,7 @@ export default function CardImageCrop({ bytes, title, maxEdge, onApply, onCancel
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
+      data-motion="dialog"
       className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] overflow-y-auto rounded-2xl bg-white p-4 text-slate-800 shadow-2xl backdrop:bg-black/50 min-[480px]:w-[calc(430px-2rem)]"
       onCancel={(event) => { event.preventDefault(); if (!busy) onCancel(); }}
     >
@@ -112,7 +121,7 @@ export default function CardImageCrop({ bytes, title, maxEdge, onApply, onCancel
           <label className="flex items-center justify-between gap-3 text-[13px]">
             裁切比例
             <select className="dsh-input min-h-11 px-3" value={ratio}
-              onChange={(event) => { setRatio(event.target.value as keyof typeof RATIOS); setOffset({ x: 0.5, y: 0.5 }); }}>
+              onChange={(event) => { setRatio(event.target.value as keyof typeof RATIOS); setOffset(CENTER); }}>
               {Object.entries(RATIOS).map(([key, value]) => <option key={key} value={key}>{value.label}</option>)}
             </select>
           </label>
@@ -150,8 +159,11 @@ export default function CardImageCrop({ bytes, title, maxEdge, onApply, onCancel
           {source.mime === 'image/gif' && <p className="text-[11px] text-slate-500">应用后 GIF 会转为静态图片。</p>}
         </fieldset>
       )}
-      {error && <p role="alert" className="mt-2 text-[12px] text-red-600">{error}</p>}
-      <div className="mt-3 flex justify-end gap-2">
+      {error && <p data-motion="status" role="alert" className="mt-2 text-[12px] text-red-600">{error}</p>}
+      <div className="mt-3 flex flex-wrap justify-end gap-2">
+        <button type="button" className="dsh-chip mr-auto min-h-11 px-3 disabled:opacity-40"
+          disabled={!source || busy || (ratio === 'original' && zoom === 1)}
+          onClick={() => { setRatio('original'); setZoom(1); setOffset(CENTER); }}>还原取景</button>
         <button type="button" className="dsh-chip min-h-11 px-4 disabled:opacity-40" disabled={busy} onClick={onCancel}>取消</button>
         <button type="button" className="dsh-btn min-h-11 px-4 text-[13px] disabled:opacity-40" disabled={!source || busy}
           onClick={() => void apply()}>{busy ? '处理中…' : '应用'}</button>

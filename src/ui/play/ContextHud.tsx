@@ -48,8 +48,8 @@ export default function ContextHud() {
       </button>
 
       {open && info && (
-        <div className="fixed inset-0 z-30 flex items-end bg-black/35" onClick={() => setOpen(false)}>
-          <div className="dsh-sheet max-h-[70%] w-full overflow-y-auto p-4" onClick={(e) => e.stopPropagation()}>
+        <div data-motion="backdrop" className="fixed inset-0 z-30 flex items-end bg-black/35" onClick={() => setOpen(false)}>
+          <div data-motion="panel" className="dsh-sheet max-h-[70%] w-full overflow-y-auto p-4" onClick={(e) => e.stopPropagation()}>
             <div className="mb-3 flex items-center justify-between">
               <div className="text-[15px] font-semibold text-slate-800">上下文占用</div>
               <button type="button" className="dsh-chip" onClick={() => setOpen(false)}>关闭</button>

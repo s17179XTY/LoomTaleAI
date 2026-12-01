@@ -13,6 +13,7 @@ import type { ChatRecord } from '../../core/storage/types';
 import MessageBubble from './MessageBubble';
 import CardPagePanel from './CardPagePanel';
 import Composer from './Composer';
+import { useMessageMotion } from './useMessageMotion';
 
 function formatTokens(n: number): string {
   return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
@@ -70,6 +71,8 @@ export default function PlayScreen() {
   const thinkingLabelNow = thinkingLevels.find((l) => l.value === thinkingLevel)?.label ?? null;
   const [memoryOn, setMemoryOn] = useSettingFlag('summaryEnabled', true);
   const showToast = useNav((s) => s.showToast);
+  const setTab = useNav((s) => s.setTab);
+  const noModel = modelLabel === NO_MODEL_LABEL;
   const [editingSummary, setEditingSummary] = useState<string | null>(null);
   const [summaryDraft, setSummaryDraft] = useState('');
   const [mods, setMods] = useState<ModRecord[]>([]);
@@ -101,6 +104,7 @@ export default function PlayScreen() {
   useEffect(() => { setRenderLimit(60); }, [chatId]);
   // 卡片打开时互动页占满聊天框；发出第一条消息后自动收起
   const showPage = Boolean(cardUiHtml) && (!hasMessages || pageOpen);
+  const messageMotion = useMessageMotion(messages, chatId, streaming, Boolean(draft), !showPage);
 
   useEffect(() => {
     void init();
@@ -199,11 +203,17 @@ export default function PlayScreen() {
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="truncate text-[15px] font-semibold text-slate-800">{cardName || '加载中…'}</div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400">
-              <span aria-hidden="true" className={'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
-                (modelLabel === NO_MODEL_LABEL ? 'bg-slate-400' : 'bg-[#34c759]')} />
-              <span className="truncate">{modelLabel}</span>
-            </div>
+            {noModel ? (
+              <button type="button" onClick={() => setTab('settings')}
+                className="mt-0.5 inline-flex min-h-7 max-w-full items-center gap-1.5 text-[12px] font-medium text-[var(--dsh-blue)] hover:underline">
+                <span>{modelLabel}</span><span>· 去配置</span>
+              </button>
+            ) : (
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500">
+                <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#34c759]" />
+                <span className="truncate">{modelLabel}</span>
+              </div>
+            )}
           </div>
           {/* 右上角：+ 新对话、⋮ 菜单。图标不要边框、菜单宽度跟着文字走（使用者要求） */}
           <div className="flex shrink-0 items-center gap-0.5">
@@ -238,6 +248,7 @@ export default function PlayScreen() {
                 <div
                   className="dsh-float absolute right-0 top-10 z-30 w-max min-w-[6.5rem] overflow-hidden rounded-2xl bg-white py-1 text-[13px] shadow-lg"
                   data-testid="play-menu-panel"
+                   data-motion="popover"
                 >
                   {cardUiHtml && hasMessages && !pageOpen && (
                     <MenuItem label="互动页" onClick={() => { setPageOpen(true); setMenuOpen(false); }} />
@@ -292,6 +303,7 @@ export default function PlayScreen() {
                     rules={regexRules}
                     avatarText={m.role === 'assistant' ? avatarText : undefined}
                     avatarUrl={m.role === 'assistant' ? (avatarUrl ?? undefined) : undefined}
+                    animateIn={messageMotion.ids.has(m.id)}
                     showOptions={m.id === lastId && !draft && !streaming}
                     onOption={(t) => void send(t)}
                     actions={{
@@ -303,7 +315,7 @@ export default function PlayScreen() {
                   />
                 ))}
               {draft && (
-                <MessageBubble role="assistant" raw={draft} streaming showOptions={false} onOption={() => {}} avatarText={avatarText} avatarUrl={avatarUrl ?? undefined} />
+                <MessageBubble role="assistant" raw={draft} streaming animateIn={messageMotion.draft} showOptions={false} onOption={() => {}} avatarText={avatarText} avatarUrl={avatarUrl ?? undefined} />
               )}
               {waiting && (
                 <div className="flex items-start gap-2 px-3 py-2" data-testid="waiting-hint">
@@ -380,6 +392,7 @@ export default function PlayScreen() {
           : 0}
         restoreText={restoreInput}
         restoreImages={restoreImages}
+        noModel={noModel}
         onConsumeRestore={consumeRestoreInput}
         onSend={(t, images) => void send(t, images)}
         onStop={stop}
@@ -387,8 +400,8 @@ export default function PlayScreen() {
       />
 
       {sheet && (
-        <div className="absolute inset-0 z-20 flex flex-col justify-end bg-black/35" onClick={() => setSheet(null)}>
-          <div className="dsh-sheet max-h-[70%] overflow-y-auto p-4" onClick={(e) => e.stopPropagation()}>
+        <div data-motion="backdrop" className="absolute inset-0 z-20 flex flex-col justify-end bg-black/35" onClick={() => setSheet(null)}>
+          <div data-motion="panel" className="dsh-sheet max-h-[70%] overflow-y-auto p-4" onClick={(e) => e.stopPropagation()}>
             <div className="mb-3 flex items-center justify-between">
               <div className="text-[15px] font-semibold text-slate-800">
                 {sheet === 'chats' ? '对话列表'

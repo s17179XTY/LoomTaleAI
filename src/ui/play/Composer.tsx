@@ -1,9 +1,19 @@
 import { useLayoutEffect, useRef, useState, type ChangeEvent } from 'react';
 import { useComposer } from '../../state/useComposer';
-import { MAX_CHAT_IMAGES, prepareChatImage, type ChatImage } from '../../core/storage/chatImages';
+import {
+  CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_MAX_EDGE, MAX_CHAT_IMAGES, chatImageDraft, prepareChatImage,
+  type ChatImage, type ChatImageDraft,
+} from '../../core/storage/chatImages';
+import ImageCrop from '../components/ImageCrop';
 import { useChatImageUrl } from './ChatImageView';
 
-const NO_IMAGES: readonly ChatImage[] = [];
+const NO_IMAGES: readonly ChatImageDraft[] = [];
+interface EditDraft {
+  key: string;
+  index: number;
+  image: ChatImageDraft;
+  source: Uint8Array<ArrayBuffer>;
+}
 
 /**
  * 底部输入列。
@@ -16,12 +26,13 @@ const NO_IMAGES: readonly ChatImage[] = [];
  * `safe-bottom` 只给整个画面最底部的那一条（在 AppShell 的导航上），这里只留一般内距。
  */
 export default function Composer({
-  draftKey, disabled, streaming, summarizing, contextPercent, restoreText, restoreImages, onConsumeRestore,
+  draftKey, disabled, noModel, streaming, summarizing, contextPercent, restoreText, restoreImages, onConsumeRestore,
   onSend, onStop, onOpenContext,
 }: {
   /** 草稿归属（对话 id）；换对话就换一份草稿 */
   draftKey: string;
   disabled?: boolean;
+  noModel?: boolean;
   streaming?: boolean;
   summarizing?: boolean;
   /** 0–100，画成输入框右边的环形进度图标 */
@@ -42,6 +53,8 @@ export default function Composer({
   const selection = useRef<symbol | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [imageError, setImageError] = useState('');
+  const [edit, setEdit] = useState<EditDraft | null>(null);
+  const editing = !disabled && !locked && edit?.key === key && images[edit.index] === edit.image ? edit : null;
 
   // 在第一个字之前按停止或发送被拒 → 恢复完整草稿，包括只发图片的情况。
   useLayoutEffect(() => {
@@ -64,13 +77,18 @@ export default function Composer({
     return () => window.removeEventListener('resize', resize);
   }, [text]);
 
-  useLayoutEffect(() => () => { selection.current = null; }, [key]);
+  useLayoutEffect(() => {
+    setPreparing(false);
+    setImageError('');
+    setEdit(null);
+    return () => { selection.current = null; };
+  }, [key]);
 
   const pick = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
     // 移除后可以再次选择同一文件。
     event.target.value = '';
-    if (!files.length || disabled || locked || selection.current) return;
+    if (!files.length || disabled || locked || editing || selection.current) return;
     if (files.length + images.length > MAX_CHAT_IMAGES) {
       setImageError(`每条消息最多添加 ${MAX_CHAT_IMAGES} 张图片。`);
       return;
@@ -79,7 +97,7 @@ export default function Composer({
     selection.current = ticket;
     setPreparing(true);
     setImageError('');
-    const added: ChatImage[] = [];
+    const added: ChatImageDraft[] = [];
     let failure = '';
     // 逐张解码，避免手机同时展开多张原图。
     for (const file of files) {
@@ -96,7 +114,7 @@ export default function Composer({
     selection.current = null;
   };
 
-  const canSend = !disabled && !locked && !preparing && (Boolean(text.trim()) || images.length > 0);
+  const canSend = !disabled && !locked && !preparing && !editing && (Boolean(text.trim()) || images.length > 0);
   const submit = () => {
     if (!canSend) return;
     useComposer.getState().clear(key);
@@ -107,17 +125,34 @@ export default function Composer({
   return (
     <div className="dsh-tabbar px-3 pb-1 pt-2.5">
       {images.length > 0 && (
-        <div className="mb-2 flex flex-wrap gap-2">
+        <div data-motion="popover" className="mb-2 flex flex-wrap gap-2">
           {images.map((image, index) => (
-            <DraftImage key={index} image={image} index={index} disabled={disabled || locked || preparing}
+            <DraftImage key={index} image={image} index={index} disabled={disabled || locked || preparing || !!editing}
+              onEdit={() => setEdit({ key, index, image, source: new Uint8Array(image.original ?? image.bytes) })}
               onRemove={() => useComposer.getState().setImages(key, images.filter((_, i) => i !== index))} />
           ))}
         </div>
       )}
-      {imageError && <p role="alert" className="mb-2 text-[12px] text-red-600">{imageError}</p>}
-      {preparing && <p role="status" className="mb-2 text-[12px] text-slate-500">正在处理图片…</p>}
+      {editing && (
+        <ImageCrop
+          key={`${editing.key}:${editing.index}`} title={`调整图片 ${editing.index + 1}`} bytes={editing.source}
+          maxEdge={CHAT_IMAGE_MAX_EDGE} maxBytes={CHAT_IMAGE_MAX_BYTES} initialFraming={editing.image.framing}
+          onCancel={() => setEdit(null)}
+          onApply={(output, framing) => {
+            const draft = useComposer.getState();
+            const current = draft.images[editing.key];
+            if (current?.[editing.index] === editing.image) {
+              const next = chatImageDraft(output, editing.image.original ?? editing.image.bytes, framing);
+              draft.setImages(editing.key, current.map((image, index) => index === editing.index ? next : image));
+            }
+            setEdit(null);
+          }}
+        />
+      )}
+      {imageError && <p data-motion="status" role="alert" className="mb-2 text-[12px] text-red-600">{imageError}</p>}
+      {preparing && <p data-motion="status" role="status" className="mb-2 text-[12px] text-slate-500">正在处理图片…</p>}
       <div className="flex items-end gap-2">
-        <button type="button" aria-label="添加图片" onClick={() => fileInput.current?.click()}
+        <button type="button" aria-label="添加图片" data-motion="press" onClick={() => fileInput.current?.click()}
           disabled={disabled || locked || preparing || images.length >= MAX_CHAT_IMAGES}
           className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-slate-600 active:bg-black/5 disabled:opacity-40">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
@@ -135,7 +170,7 @@ export default function Composer({
             disabled={disabled || locked}
             onChange={(e) => useComposer.getState().setText(key, e.target.value)}
             rows={1}
-            placeholder={summarizing ? '正在整理之前的记忆…' : streaming ? 'AI 正在回复…' : '开始你的第一次 AI 聊天吧'}
+            placeholder={summarizing ? '正在整理之前的记忆…' : streaming ? 'AI 正在回复…' : noModel ? '可先写草稿，配置模型后发送' : '开始你的第一次 AI 聊天吧'}
             className="max-h-[min(8rem,30dvh)] min-h-[22px] min-w-0 flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed outline-none placeholder:text-slate-400 disabled:opacity-60"
           />
         </div>
@@ -145,6 +180,7 @@ export default function Composer({
           type="button"
           onClick={onOpenContext}
           data-testid="context-button"
+          data-motion="press"
           aria-label="上下文占用"
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-slate-500 active:bg-black/5"
         >
@@ -175,13 +211,17 @@ export default function Composer({
   );
 }
 
-function DraftImage({ image, index, disabled, onRemove }: {
-  image: ChatImage; index: number; disabled?: boolean; onRemove: () => void;
+function DraftImage({ image, index, disabled, onEdit, onRemove }: {
+  image: ChatImage; index: number; disabled?: boolean; onEdit: () => void; onRemove: () => void;
 }) {
   const url = useChatImageUrl(image.bytes, image.mime);
   return (
-    <div className="relative h-16 w-16 shrink-0 rounded-xl bg-slate-100">
-      {url && <img src={url} alt={`待发送图片 ${index + 1}`} className="h-full w-full rounded-xl object-cover" />}
+    <div className="relative h-[72px] w-[72px] shrink-0 rounded-xl bg-slate-100">
+      <button type="button" aria-label={`调整图片 ${index + 1}`} disabled={disabled} onClick={onEdit}
+        className="block h-full w-full overflow-hidden rounded-xl disabled:opacity-60">
+        {url && <img src={url} alt={`待发送图片 ${index + 1}`} className="h-full w-full object-cover" />}
+        <span aria-hidden="true" className="absolute inset-x-0 bottom-0 rounded-b-xl bg-slate-900/75 py-0.5 text-[11px] text-white">调整</span>
+      </button>
       <button type="button" aria-label={`移除图片 ${index + 1}`} disabled={disabled} onClick={onRemove}
         className="absolute right-0 top-0 h-8 w-8 rounded-full bg-slate-900/75 text-white disabled:opacity-40">×</button>
     </div>
@@ -192,16 +232,16 @@ function ContextRing({ percent }: { percent: number }) {
   const r = 9;
   const c = 2 * Math.PI * r;
   const filled = (percent / 100) * c;
-  const color = percent >= 90 ? '#ef4444' : percent >= 75 ? '#f59e0b' : '#0072e3';
+  const color = percent >= 90 ? 'var(--dsh-danger)' : percent >= 75 ? 'var(--dsh-warn)' : 'var(--dsh-blue)';
   return (
     <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="12" cy="12" r={r} fill="none" stroke="rgba(16,24,40,0.14)" strokeWidth="2.4" />
+      <circle cx="12" cy="12" r={r} fill="none" stroke="var(--dsh-line)" strokeWidth="2.4" />
       <circle
         cx="12" cy="12" r={r} fill="none" stroke={color} strokeWidth="2.4" strokeLinecap="round"
         strokeDasharray={`${filled} ${c - filled}`}
         transform="rotate(-90 12 12)"
       />
-      <text x="12" y="15" textAnchor="middle" fontSize="7.5" fill="#737b8c">{Math.round(percent)}</text>
+      <text x="12" y="15" textAnchor="middle" fontSize="7.5" fill="var(--dsh-ink-2)">{Math.round(percent)}</text>
     </svg>
   );
 }

@@ -131,12 +131,12 @@ function isPixelOnlyPng(bytes: Uint8Array): boolean {
 
 /** 把预览里的同一块区域从原图取样，绝不把已丢失的像素用放大来补。 */
 export async function renderCardImage(
-  { bytes, mime, image }: CardImageSource, maxEdge: number, framing: ImageFraming,
+  { bytes, mime, image }: CardImageSource, maxEdge: number, framing: ImageFraming, maxBytes = CARD_IMAGE_MAX_BYTES,
 ): Promise<CompressedImage> {
   const { naturalWidth, naturalHeight } = image;
   const crop = getImageCrop(naturalWidth, naturalHeight, framing);
   if (crop.width === naturalWidth && crop.height === naturalHeight &&
-      Math.max(naturalWidth, naturalHeight) <= maxEdge && bytes.byteLength <= CARD_IMAGE_MAX_BYTES &&
+      Math.max(naturalWidth, naturalHeight) <= maxEdge && bytes.byteLength <= maxBytes &&
       mime === 'image/png' && isPixelOnlyPng(bytes)) {
     return { bytes, mime, width: naturalWidth, height: naturalHeight };
   }
@@ -157,7 +157,7 @@ export async function renderCardImage(
       ctx.drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, width, height);
       for (const encoder of encoders) {
         const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, encoder, 0.95));
-        if (!blob || blob.size > CARD_IMAGE_MAX_BYTES) continue;
+        if (!blob || blob.size > maxBytes) continue;
         const encoded = new Uint8Array(await blob.arrayBuffer());
         const encodedMime = sniffImageMime(encoded);
         // 不支持 WebP 编码的浏览器可能回传 PNG；MIME 必须与字节一致。
@@ -168,67 +168,5 @@ export async function renderCardImage(
     throw new Error('无法处理这张图片或处理后仍过大，请换一张图片');
   } finally {
     canvas.width = canvas.height = 1;
-  }
-}
-
-function maxEdgeOf(bytes: Uint8Array, mime: AllowedImageMime): Promise<{ width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime }));
-    const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      resolve({ width: img.naturalWidth, height: img.naturalHeight });
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error('图片解码失败，可能已损坏'));
-    };
-    img.src = url;
-  });
-}
-
-/**
- * 聊天发送图片压到指定最长边。卡片图片改走上面的裁切与保真流程。
- * 浏览器没有 canvas 能力时（例如测试环境）退化成「原样存」—— 体积已经在前面校验过了。
- */
-export async function compressImage(
-  bytes: Uint8Array,
-  mime: AllowedImageMime,
-  maxEdge: number,
-  forceCanvas = false,
-): Promise<CompressedImage> {
-  const { width, height } = await maxEdgeOf(bytes, mime);
-  if (width > IMAGE_MAX_EDGE || height > IMAGE_MAX_EDGE) {
-    throw new Error(`图片尺寸太大（${width}×${height}），最长边请压到 ${IMAGE_MAX_EDGE} 以内`);
-  }
-  if (typeof document === 'undefined' || (!forceCanvas && width <= maxEdge && height <= maxEdge === false)) {
-    return { bytes, mime, width, height };
-  }
-  const scale = Math.min(1, maxEdge / Math.max(width, height));
-  const targetW = Math.max(1, Math.round(width * scale));
-  const targetH = Math.max(1, Math.round(height * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = targetW;
-  canvas.height = targetH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return { bytes, mime, width, height };
-
-  const url = URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type: mime }));
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('图片解码失败'));
-      el.src = url;
-    });
-    ctx.drawImage(img, 0, 0, targetW, targetH);
-    const outMime: AllowedImageMime = mime === 'image/gif' ? 'image/png' : mime;
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, outMime, 0.9));
-    if (!blob) return { bytes, mime, width, height };
-    const buf = new Uint8Array(await blob.arrayBuffer());
-    return { bytes: buf, mime: outMime, width: targetW, height: targetH };
-  } finally {
-    URL.revokeObjectURL(url);
   }
 }

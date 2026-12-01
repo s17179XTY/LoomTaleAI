@@ -78,6 +78,7 @@ report.chrome = await evaluate(`(() => {
   const header = document.querySelector('header');
   return {
     bodyBg: body,
+    theme: document.documentElement.dataset.dshTheme ?? 'light',
     navButtonHeight: navBtn ? Math.round(navBtn.getBoundingClientRect().height) : 0,
     headerHasContextText: header ? header.innerText.includes('上下文') : false,
     headerText: header ? header.innerText.replace(/\\s+/g, ' ').slice(0, 60) : '',
@@ -342,7 +343,7 @@ await shot('u2-chatlist');
 
 report.logs = logs;
 report.pass =
-  report.chrome.bodyBg === 'rgb(255, 255, 255)' &&
+  report.chrome.bodyBg === (report.chrome.theme === 'dark' ? 'rgb(13, 13, 13)' : 'rgb(243, 246, 251)') &&
   report.chrome.navButtonHeight >= 56 &&
   report.chrome.headerHasContextText === false &&
   report.hud.exists && report.hud.betweenInputAndSend &&

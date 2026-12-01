@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { ChatImage } from '../core/storage/chatImages';
+import type { ChatImageDraft } from '../core/storage/chatImages';
 
 /**
  * 输入框草稿（按对话 id 存）。
@@ -10,9 +10,9 @@ import type { ChatImage } from '../core/storage/chatImages';
  */
 export interface ComposerDraftState {
   texts: Record<string, string>;
-  images: Record<string, readonly ChatImage[]>;
+  images: Record<string, readonly ChatImageDraft[]>;
   setText: (key: string, text: string) => void;
-  setImages: (key: string, images: readonly ChatImage[]) => void;
+  setImages: (key: string, images: readonly ChatImageDraft[]) => void;
   clear: (key: string) => void;
 }
 
