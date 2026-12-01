@@ -4,6 +4,7 @@ import { makeTestEnv } from './helpers/env';
 import { MIGRATION_SQL } from './helpers/migration';
 import { route } from '../src/router';
 import { sha256Hex } from '../src/http';
+import type { D1Database, D1PreparedStatement } from '../src/types';
 
 const ORIGIN = 'https://air-roleplay.pages.dev';
 
@@ -91,6 +92,22 @@ describe('router', () => {
     expect(body.code).toBe('internal');
   });
 
+  it.each([
+    ['D1_ERROR: UNIQUE constraint failed', 500, 'internal'],
+    ['KV PUT failed: 503 Service Unavailable', 503, 'backend_unavailable'],
+    ['D1_ERROR: Too many API requests by single Worker invocation', 503, 'backend_quota'],
+  ])('服务故障和已知资源上限不会混报：%s', async (text, status, code) => {
+    const env = makeTestEnv(MIGRATION_SQL);
+    env.DB.prepare = () => { throw new Error(text); };
+    const worker = (await import('../src/index')).default;
+    const res = await worker.fetch(new Request('https://api.example.com/api/me', {
+      headers: { origin: ORIGIN, authorization: 'Bearer local-fixture' },
+    }), env);
+    expect(res.status).toBe(status);
+    expect(res.headers.get('access-control-allow-origin')).toBe(ORIGIN);
+    expect(await res.json()).toMatchObject({ code });
+  });
+
   it('未帶 token 的 /api/sync/pull 回 401', async () => {
     const env = makeTestEnv(MIGRATION_SQL);
     const res = await route(new Request('https://api.example.com/api/sync/pull?cursor=0'), env);
@@ -147,6 +164,95 @@ describe('router', () => {
     expect(me.status).toBe(200);
     const meBody = (await me.json()) as { username: string };
     expect(meBody.username).toBe('alice');
+  });
+
+  async function registered() {
+    const env = makeTestEnv(MIGRATION_SQL);
+    const created = await route(post('/api/admin/invites', {}, { 'x-admin-secret': 'test-secret' }), env);
+    const { code } = (await created.json()) as { code: string };
+    const response = await route(post('/api/auth/register', {
+      username: 'alice', inviteCode: code, authKey: 'k', kdf: '{}', wrappedDek: 'w',
+      recoveryAuthKey: 'ra', recoveryWrappedDek: 'rw',
+    }), env);
+    const { accessToken } = (await response.json()) as { accessToken: string };
+    return { env, headers: { origin: ORIGIN, authorization: 'Bearer ' + accessToken } };
+  }
+
+  it('16 MiB 明文及加密开销可上传；分块上传超上限立即拒绝，无需等到 EOF', async () => {
+    const { env, headers } = await registered();
+    const target = (id: string) => 'https://api.example.com/api/blob/' + id;
+    const maxPlain = 16 * 1024 * 1024;
+    const valid = await route(new Request(target('max'), {
+      method: 'PUT', headers, body: new Uint8Array(maxPlain + 33),
+    }), env);
+    expect(valid.status).toBe(200);
+
+    let reads = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        reads++;
+        if (reads <= 9) controller.enqueue(new Uint8Array(2 * 1024 * 1024));
+        else controller.close();
+      },
+    }, { highWaterMark: 0 });
+    const limited = await route(new Request(target('excess'), {
+      method: 'PUT', headers, body, duplex: 'half',
+    } as RequestInit & { duplex: 'half' }), env);
+    expect(limited.status).toBe(413);
+    expect(limited.headers.get('access-control-allow-origin')).toBe(ORIGIN);
+    expect(await limited.json()).toMatchObject({ code: 'blob_too_large' });
+    expect(reads).toBe(9); // cap is hit at the ninth chunk; no tenth pull to discover EOF
+    expect(await env.DB.prepare('SELECT size FROM blobs WHERE blob_id = ?').bind('excess').first()).toBeNull();
+  });
+
+  function withFreeD1Budget(db: D1Database): D1Database {
+    // Cloudflare: each binding operation counts once, including a batch of multiple SQL statements.
+    let calls = 0;
+    function count() {
+      if (++calls > 50) throw new Error('D1_ERROR: Too many API requests by single Worker invocation');
+    }
+    const original = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+    function wrap(stmt: D1PreparedStatement): D1PreparedStatement {
+      const wrapped: D1PreparedStatement = {
+        bind: (...args) => wrap(stmt.bind(...args)),
+        first: <T>(col?: string) => { count(); return stmt.first<T>(col); },
+        all: <T>() => { count(); return stmt.all<T>(); },
+        run: () => { count(); return stmt.run(); },
+      };
+      original.set(wrapped, stmt);
+      return wrapped;
+    }
+    return {
+      prepare: (query) => wrap(db.prepare(query)),
+      batch: (statements) => {
+        count();
+        return db.batch(statements.map((stmt) => original.get(stmt) ?? stmt));
+      },
+      exec: (query) => { count(); return db.exec(query); },
+    };
+  }
+
+  it('保留旧客户端一批 20 笔的协议；新建、替换素材引用和删除都不超免费 D1 调用上限', async () => {
+    const { env, headers } = await registered();
+    const tokened = (records: unknown[]) => post('/api/sync/push', { records }, headers);
+    const records = Array.from({ length: 20 }, (_, i) => ({
+      kind: 'assetMeta', id: 'a' + i, rev: 1, baseRev: 0, updatedAt: 1, size: 11,
+      ciphertext: 'CIPHER', blobRef: 'old-' + i,
+    }));
+    const writes = [
+      [records, 1],
+      [records.map((row, i) => ({ ...row, size: 12, baseRev: 1, blobRef: 'new-' + i })), 2],
+      [records.map((row) => ({ ...row, deleted: true })), 0],
+    ] as const;
+    for (const [rows, rev] of writes) {
+      const response = await route(tokened(rows), { ...env, DB: withFreeD1Budget(env.DB) });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        accepted: rows.map(({ kind, id }) => ({ kind, id, rev })),
+      });
+    }
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM records').first('n')).toBe(0);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM changes').first('n')).toBe(60);
   });
 
   it('push 走 HTTP：帶 token 可以推、token 錯了不行', async () => {

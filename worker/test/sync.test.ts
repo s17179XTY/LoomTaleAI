@@ -82,7 +82,7 @@ describe('sync push/pull', () => {
     await handlePush(env, USER, { records: [rec({ rev: 1, baseRev: 1, ciphertext: 'CT-2' })] });
     const res = await handlePush(env, USER, { records: [rec({ rev: 1, baseRev: 1, ciphertext: 'CT-3' })] });
     expect(res.body.accepted).toEqual([{ kind: 'chat', id: 'chat_1', rev: 3 }]);
-    expect(res.body.conflicts).toEqual([{ kind: 'chat', id: 'chat_1', serverRev: 2, serverCiphertext: 'CT-2' }]);
+    expect(res.body.conflicts).toEqual([{ kind: 'chat', id: 'chat_1', serverRev: 2, serverCiphertext: 'CT-2', serverBlobRef: null }]);
   });
 
   it('大于 64 KiB 的冲突也返回被覆盖的完整密文，供设备保留副本', async () => {

@@ -1,6 +1,6 @@
 import Dexie, { type DBCoreMutateRequest, type DBCorePutRequest } from 'dexie';
 import type { DshDB } from '../storage/db';
-import { db as liveDb, onDatabaseCreated } from '../storage/db';
+import { db as liveDb, newId, onDatabaseCreated } from '../storage/db';
 import { keyOf, SYNC_TABLES, type SyncKind } from './kinds';
 
 export interface OutboxEntry {
@@ -8,18 +8,26 @@ export interface OutboxEntry {
   id: string;
   deleted: 0 | 1;
   queuedAt: number;
+  changeId?: string;
 }
 
 const TABLE_BY_NAME = new Map<string, SyncKind>(
   Object.entries(SYNC_TABLES).map(([kind, table]) => [table, kind as SyncKind]),
 );
 
-/** 同步層自己套用遠端資料時設為 true，避免「套用遠端 → 產生本地變更 → 再推回去」的無限迴圈 */
-let applyingRemote = false;
+const remoteTransactions = new WeakSet<object>();
 const installed = new WeakSet<DshDB>();
 
-export function setApplyingRemote(flag: boolean): void {
-  applyingRemote = flag;
+/** 只抑制这笔远端落库的事务，不能把同时发生的用户编辑也屏蔽。 */
+export function applyWithoutOutbox<T>(db: DshDB, tables: readonly string[], write: () => Promise<T>): Promise<T> {
+  return db.transaction('rw', tables, async (tx) => {
+    remoteTransactions.add(tx.idbtrans);
+    try {
+      return await write();
+    } finally {
+      remoteTransactions.delete(tx.idbtrans);
+    }
+  });
 }
 
 function current(): DshDB {
@@ -30,14 +38,26 @@ export async function pendingCount(target: DshDB = current()): Promise<number> {
   return target.syncOutbox.count();
 }
 
-export async function takeOutbox(limit: number, target: DshDB = current()): Promise<OutboxEntry[]> {
-  const rows = await target.syncOutbox.limit(limit).toArray();
-  return rows as OutboxEntry[];
+export async function takeOutbox(
+  limit: number,
+  target: DshDB = current(),
+  after?: [string, string],
+): Promise<OutboxEntry[]> {
+  const range = after ? target.syncOutbox.where('[kind+id]').above(after) : target.syncOutbox.toCollection();
+  return range.limit(limit).toArray() as Promise<OutboxEntry[]>;
 }
 
 export async function clearOutbox(entries: OutboxEntry[], target: DshDB = current()): Promise<void> {
-  const keys = entries.map((e) => [e.kind, e.id] as [string, string]);
-  await target.syncOutbox.bulkDelete(keys);
+  await target.transaction('rw', target.syncOutbox, async () => {
+    const keys = entries.map((entry) => [entry.kind, entry.id] as [string, string]);
+    const current = await target.syncOutbox.bulkGet(keys);
+    const confirmed = keys.filter((_, i) => {
+      const sent = entries[i];
+      const row = current[i];
+      return row && row.deleted === sent.deleted && row.queuedAt === sent.queuedAt && row.changeId === sent.changeId;
+    });
+    if (confirmed.length) await target.syncOutbox.bulkDelete(confirmed);
+  });
 }
 
 /** Dexie 的 delete 傳進來的是主鍵：字串（單主鍵）或陣列（複合主鍵） */
@@ -96,17 +116,18 @@ export async function installSyncTap(target: DshDB): Promise<void> {
                 ) => Promise<unknown>;
                 return (req: DBCoreMutateRequest) => {
                   const result = original.call(tableTarget, req);
-                  if (applyingRemote) return result;
+                  if (remoteTransactions.has(req.trans)) return result;
 
                   const at = Date.now();
+                  const changeId = newId('ob_');
                   const entries: OutboxEntry[] = [];
                   if (req.type === 'put' || req.type === 'add') {
                     for (const value of req.values) {
                       if (!value || typeof value !== 'object') continue;
-                      entries.push({ kind, id: keyOf(kind, value as Record<string, unknown>), deleted: 0, queuedAt: at });
+                      entries.push({ kind, id: keyOf(kind, value as Record<string, unknown>), deleted: 0, queuedAt: at, changeId });
                     }
                   } else if (req.type === 'delete') {
-                    for (const id of idsFromKeys(req.keys)) entries.push({ kind, id, deleted: 1, queuedAt: at });
+                    for (const id of idsFromKeys(req.keys)) entries.push({ kind, id, deleted: 1, queuedAt: at, changeId });
                   }
                   // deleteRange（也就是 clear()）刻意不處理：見上面的已知限制
                   if (entries.length === 0) return result;

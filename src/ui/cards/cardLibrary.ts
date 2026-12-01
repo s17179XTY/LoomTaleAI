@@ -4,7 +4,7 @@ import { loadCardPackage } from '../../core/storage/cardRepo';
 import { currentDbName, db } from '../../core/storage/db';
 import type { CardRecord } from '../../core/storage/types';
 
-export type CardSort = 'recent' | 'custom';
+export type CardSort = 'recent' | 'play' | 'custom';
 export interface CardLibraryPreference { sort: CardSort; order: string[] }
 
 const KEY = 'ui:cardLibrary';
@@ -17,7 +17,7 @@ export async function readCardLibraryPreference(): Promise<CardLibraryPreference
     if (entry && typeof entry === 'object') {
       const { sort, order } = entry as Partial<CardLibraryPreference>;
       return {
-        sort: sort === 'custom' ? 'custom' : 'recent',
+        sort: sort === 'custom' || sort === 'play' ? sort : 'recent',
         order: Array.isArray(order) ? order.filter((id) => typeof id === 'string') : [],
       };
     }

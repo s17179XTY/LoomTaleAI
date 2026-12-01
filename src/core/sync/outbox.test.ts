@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { switchDatabase } from '../storage/db';
-import { installSyncTap, setApplyingRemote, pendingCount, takeOutbox, clearOutbox } from './outbox';
+import { installSyncTap, applyWithoutOutbox, pendingCount, takeOutbox, clearOutbox } from './outbox';
 
 beforeEach(async () => {
   const name = `outbox-test-${Math.random().toString(36).slice(2)}`;
@@ -17,6 +17,24 @@ describe('outbox 收斂點', () => {
       providerId: null, modelPresetId: null, currentLeafId: null, createdAt: 1, updatedAt: 1, archived: 0,
     });
     expect(await pendingCount()).toBe(1);
+  });
+
+  it('浏览器没有 randomUUID 时仍可本机写入，并区分同一笔连续编辑', async () => {
+    const { db } = await import('../storage/db');
+    const previous = Object.getOwnPropertyDescriptor(crypto, 'randomUUID');
+    Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
+    try {
+      await db.settings.put({ key: 'offline', value: '1' });
+      const first = (await takeOutbox(1))[0];
+      await db.settings.put({ key: 'offline', value: '2' });
+      const next = (await takeOutbox(1))[0];
+      expect(first.changeId).toBeTruthy();
+      expect(next.changeId).not.toBe(first.changeId);
+      expect((await db.settings.get('offline'))?.value).toBe('2');
+    } finally {
+      if (previous) Object.defineProperty(crypto, 'randomUUID', previous);
+      else Reflect.deleteProperty(crypto, 'randomUUID');
+    }
   });
 
   it('同一筆改兩次只留一筆（[kind+id] 主鍵去重）', async () => {
@@ -46,9 +64,7 @@ describe('outbox 收斂點', () => {
 
   it('同步層自己套用遠端資料時不會回灌 outbox（不會無限迴圈）', async () => {
     const { db } = await import('../storage/db');
-    setApplyingRemote(true);
-    await db.settings.put({ key: 'fromServer', value: '1' });
-    setApplyingRemote(false);
+    await applyWithoutOutbox(db, ['settings'], () => db.settings.put({ key: 'fromServer', value: '1' }));
     expect(await pendingCount()).toBe(0);
   });
 

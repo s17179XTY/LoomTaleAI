@@ -1,8 +1,10 @@
 import type { BlobStateRecord, DshDB } from '../storage/db';
 import { BLOB_INLINE_LIMIT, blobIdFor, decryptBlob, encryptBlob } from './blob';
 import { readRowForSync, type EngineContext } from './engine';
-import { setApplyingRemote } from './outbox';
+import { applyWithoutOutbox } from './outbox';
 import type { SyncKind } from './kinds';
+import { SyncApiError } from './client';
+import { MAX_SYNC_BLOB_PLAIN_BYTES } from './limits';
 
 /**
  * 一次同步最多搬幾個 blob。
@@ -61,6 +63,12 @@ export async function ensureBlobUploaded(
   return task;
 }
 
+function assertBlobSize(plaintext: Uint8Array): void {
+  if (plaintext.byteLength > MAX_SYNC_BLOB_PLAIN_BYTES) {
+    throw new SyncApiError(413, 'blob_too_large', '单个素材超过同步上限（16 MiB）。');
+  }
+}
+
 async function uploadBlob(
   ctx: EngineContext,
   kind: SyncKind,
@@ -68,6 +76,8 @@ async function uploadBlob(
 ): Promise<{ blobId: string; size: number } | null> {
   const plaintext = await plaintextOf(ctx.db, kind, id);
   if (!plaintext) return null;
+  assertBlobSize(plaintext);
+  ctx.signal?.throwIfAborted();
   const blobId = await blobIdFor(plaintext);
 
   const existing = await ctx.db.blobState.get(blobId);
@@ -103,6 +113,8 @@ export async function ensureBlobLocal(
   kind: SyncKind,
   id: string,
   queued?: BlobStateRecord,
+  download = (blobId: string) => ctx.client.getBlob(blobId),
+  onError?: (err: unknown) => void,
 ): Promise<'have' | 'fetched' | 'pending' | 'broken'> {
   if (!isBlobBackedKind(kind)) return 'have';
 
@@ -126,9 +138,11 @@ export async function ensureBlobLocal(
 
   let body: Uint8Array | null = null;
   try {
-    body = await ctx.client.getBlob(cloudId);
-  } catch {
-    // 單顆 blob 的 429/500 不該拖垮整次同步：當成「還沒傳播」下次再試
+    body = await download(cloudId);
+  } catch (err) {
+    ctx.signal?.throwIfAborted();
+    // 单个素材请求失败不应阻止其他资料，记录原因并保留引用。
+    onError?.(err);
     return 'pending';
   }
   if (!body) return 'pending';
@@ -149,24 +163,28 @@ export async function ensureBlobLocal(
     return 'broken';
   }
 
-  setApplyingRemote(true);
-  try {
-    if (kind === 'assetMeta') {
-      if (state.remoteBlobId) {
-        // 聊天图片在下载过程中可能被玩家删除；update 不会重新创建已删除的素材。
-        await ctx.db.assets.update(id, { bytes: plain.buffer, size: plain.byteLength });
-      } else {
-        await ctx.db.table('assets').put({ ...row, bytes: plain.buffer, size: plain.byteLength });
-      }
-    } else {
-      await ctx.db.table('cardFiles').put({ ...row, text: new TextDecoder().decode(plain) });
+  const { db } = ctx;
+  return applyWithoutOutbox(db, [kind === 'assetMeta' ? 'assets' : 'cardFiles', 'blobState', 'syncOutbox'], async () => {
+    const current = await db.blobState.get(state.blobId);
+    if (!current || (current.remoteBlobId ?? current.blobId) !== cloudId || current.state !== 'remote') return 'have';
+    const latest = await readRowForSync(db, kind, id);
+    if (!latest) {
+      await db.blobState.delete(state.blobId);
+      return 'have';
     }
-    if (state.remoteBlobId) await ctx.db.blobState.delete(state.blobId);
-    else await ctx.db.blobState.put({ ...state, state: 'uploaded', size: plain.byteLength });
-  } finally {
-    setApplyingRemote(false);
-  }
-  return 'fetched';
+    if (await db.syncOutbox.get([kind, id])) return 'pending';
+    // 下载期间本机可能已经获得明文。只补空位，不覆盖新的本地资料。
+    const have = kind === 'assetMeta'
+      ? latest.bytes instanceof ArrayBuffer && latest.bytes.byteLength > 0
+      : typeof latest.text === 'string' && latest.text.length > 0;
+    if (!have) {
+      if (kind === 'assetMeta') await db.assets.update(id, { bytes: plain.buffer, size: plain.byteLength });
+      else await db.table('cardFiles').put({ ...latest, text: new TextDecoder().decode(plain) });
+    }
+    if (state.remoteBlobId) await db.blobState.delete(state.blobId);
+    else await db.blobState.put({ ...current, state: 'uploaded', size: plain.byteLength });
+    return have ? 'have' : 'fetched';
+  });
 }
 
 /**
@@ -179,7 +197,10 @@ export async function ensureBlobLocal(
  *
  * 只處理本地真的有明文的 blob（沒明文就無從修復），一次最多 MAX_BLOB_MIGRATE 顆。
  */
-export async function migrateBlobKeys(ctx: EngineContext): Promise<{ repaired: number; pending: number }> {
+export async function migrateBlobKeys(
+  ctx: EngineContext,
+  opts: { onRepaired?: () => void; onError?: (err: unknown) => void } = {},
+): Promise<{ repaired: number; pending: number }> {
   const rows = await ctx.db.blobState.toArray();
   const candidates = rows.filter(
     (s) => s.kind && !s.remoteBlobId && (s.state === 'broken' || s.state === 'remote' || (s.state === 'uploaded' && Boolean(s.fileKey))),
@@ -187,7 +208,9 @@ export async function migrateBlobKeys(ctx: EngineContext): Promise<{ repaired: n
 
   let repaired = 0;
   let attempts = 0;
+  let pending = 0;
   for (const state of candidates) {
+    ctx.signal?.throwIfAborted();
     if (repaired >= MAX_BLOB_MIGRATE || attempts >= MAX_BLOB_MIGRATE * 2) break;
     attempts += 1;
     const plain = await plaintextOf(ctx.db, state.kind!, state.refId);
@@ -195,6 +218,7 @@ export async function migrateBlobKeys(ctx: EngineContext): Promise<{ repaired: n
     const blobId = await blobIdFor(plain);
     if (blobId !== state.blobId) continue; // 參照過期（內容換過了），留給 outbox 重推
     try {
+      assertBlobSize(plain);
       const { body } = await encryptBlob(ctx.dek, blobId, plain);
       await ctx.client.putBlob(blobId, body, { replace: true });
       await ctx.db.blobState.put({
@@ -205,9 +229,12 @@ export async function migrateBlobKeys(ctx: EngineContext): Promise<{ repaired: n
         size: plain.byteLength,
       });
       repaired += 1;
-    } catch {
-      // 連不上或 KV 暫時失敗：下次同步再試
+      opts.onRepaired?.();
+    } catch (err) {
+      ctx.signal?.throwIfAborted();
+      if (state.state === 'uploaded') pending += 1;
+      opts.onError?.(err);
     }
   }
-  return { repaired, pending: 0 };
+  return { repaired, pending };
 }

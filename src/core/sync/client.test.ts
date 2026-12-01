@@ -78,6 +78,34 @@ describe('sync client', () => {
     await expect(client.push({ records: [] })).rejects.toMatchObject({ status: 413, code: 'quota_exceeded' });
   });
 
+  it('云端请求挂住时结束等待并报告超时', async () => {
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      if (!init?.signal) throw new Error('missing deadline');
+      return new Promise((_resolve, reject) => {
+        init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+      });
+    };
+    const client = createSyncClient({ baseUrl: 'https://api.test', fetchImpl, timeoutMs: 10 });
+    await expect(client.pull(0)).rejects.toMatchObject({ code: 'sync_timeout' });
+  });
+
+  it('整轮取消和单次超时都能结束未配合取消的请求或响应体', async () => {
+    const blocked = new Promise<Response>(() => {});
+    const abort = new AbortController();
+    const client = createSyncClient({
+      baseUrl: 'https://api.test', signal: abort.signal, fetchImpl: () => blocked,
+    });
+    const pull = client.pull(0);
+    abort.abort(new SyncApiError(408, 'sync_deadline', '本轮同步已达到时限'));
+    await expect(pull).rejects.toMatchObject({ code: 'sync_deadline' });
+
+    const withStalledBody = createSyncClient({
+      baseUrl: 'https://api.test', timeoutMs: 10,
+      fetchImpl: async () => new Response(new ReadableStream({ start() {} }), { status: 200 }),
+    });
+    await expect(withStalledBody.getBlob('waiting')).rejects.toMatchObject({ code: 'sync_timeout' });
+  }, 150);
+
   it('網路錯誤原樣往上拋（讓引擎決定要不要退避）', async () => {
     const fetchImpl = vi.fn(async () => {
       throw new TypeError('Failed to fetch');

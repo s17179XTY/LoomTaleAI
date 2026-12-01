@@ -41,7 +41,14 @@ export function makeTestD1(seedSql?: string): D1Database & { raw: DatabaseSync }
         return { results: rows, success: true, meta: { rows_read: rows.length } };
       },
       async run(): Promise<D1Result> {
-        const info = raw.prepare(query).run(...normalize(params));
+        const stmt = raw.prepare(query);
+        // D1 batch 对 SELECT 与 RETURNING 也提供 results，保留事务中的返回行。
+        if (stmt.columns().length > 0) {
+          const results = stmt.all(...normalize(params));
+          const meta = raw.prepare('SELECT changes() AS changes, last_insert_rowid() AS last_row_id').get() ?? {};
+          return { results, success: true, meta };
+        }
+        const info = stmt.run(...normalize(params));
         return {
           results: [],
           success: true,

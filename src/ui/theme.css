@@ -1,17 +1,23 @@
 /* Classic host-only palette. The author-provided card iframe uses its own CSS. */
 :root {
-  --dsh-bg: #F3F6FB;
-  --dsh-desktop-bg: #E4ECF7;
+  --dsh-bg: #F2F2F7;
+  --dsh-shell-bg: #FFFFFF;
+  --dsh-desktop-bg: #E9EDF3;
   --dsh-surface: #FFFFFF;
-  --dsh-panel: #EAF1FA;
-  --dsh-blue: #1761BC;
-  --dsh-blue-light: #1E68C4;
-  --dsh-blue-soft: #EAF1FA;
-  --dsh-ink: #182B43;
-  --dsh-ink-2: #53667D;
+  --dsh-input: #FFFFFF;
+  --dsh-panel: #F7F7F7;
+  --dsh-blue: #0072E3;
+  --dsh-blue-soft: #EEF5FF;
+  --dsh-primary-fill: #1761BC;
+  --dsh-ink: #1B1F27;
+  --dsh-ink-2: #737B8C;
+  --dsh-focus: #596577;
+  --dsh-line: rgba(16, 24, 40, 0.07);
+  --dsh-selected-line: rgba(0, 114, 227, 0.24);
+  --dsh-bottom: rgba(255, 255, 255, 0.94);
   --dsh-action-ink: #FFFFFF;
-  --dsh-chat-user-top: #2669B6;
-  --dsh-chat-user-bottom: #205A9F;
+  --dsh-chat-user-top: #0072E3;
+  --dsh-chat-user-bottom: #0072E3;
   --dsh-chat-user-ink: #FFFFFF;
   --dsh-danger: #A92B3A;
   --dsh-danger-bg: #FCEEF0;
@@ -21,23 +27,29 @@
   --dsh-warn-bg: #FFF3DD;
   --dsh-ready: #176B43;
   --dsh-native-scheme: light;
-  --dsh-shadow-card: 0 2px 10px rgba(24, 43, 67, 0.06);
-  --dsh-shadow-float: 0 12px 34px rgba(24, 43, 67, 0.16);
-  --dsh-shadow-bubble: 0 4px 20px rgba(24, 43, 67, 0.08);
-  --dsh-shadow-user: 0 5px 18px rgba(32, 90, 159, 0.18);
+  --dsh-shadow-card: 0 2px 10px rgba(16, 24, 40, 0.05);
+  --dsh-shadow-float: 0 12px 34px rgba(16, 24, 40, 0.12);
+  --dsh-shadow-bubble: 0 8px 26px rgba(0, 114, 227, 0.10), 0 1px 3px rgba(16, 24, 40, 0.05);
+  --dsh-shadow-user: 0 10px 24px rgba(0, 114, 227, 0.30);
   --dsh-shadow-btn: 0 5px 15px rgba(23, 97, 188, 0.20);
 }
 
 :root[data-dsh-theme="dark"] {
   --dsh-bg: #0D0D0D;
+  --dsh-shell-bg: var(--dsh-bg);
   --dsh-desktop-bg: #080808;
   --dsh-surface: #171717;
   --dsh-panel: #242424;
+  --dsh-input: var(--dsh-panel);
   --dsh-blue: #DADADA;
-  --dsh-blue-light: #F2F2F2;
   --dsh-blue-soft: #292929;
+  --dsh-primary-fill: linear-gradient(180deg, #F2F2F2, var(--dsh-blue));
   --dsh-ink: #F3F3F3;
   --dsh-ink-2: #B8B8B8;
+  --dsh-focus: #B8B8B8;
+  --dsh-line: color-mix(in srgb, var(--dsh-ink) 15%, transparent);
+  --dsh-selected-line: color-mix(in srgb, var(--dsh-blue) 35%, transparent);
+  --dsh-bottom: color-mix(in srgb, var(--dsh-surface) 96%, transparent);
   --dsh-action-ink: #121212;
   --dsh-chat-user-top: #343434;
   --dsh-chat-user-bottom: #2A2A2A;
@@ -69,13 +81,9 @@
 }
 
 :root {
-  --dsh-input: var(--dsh-panel);
-  --dsh-line: color-mix(in srgb, var(--dsh-ink) 15%, transparent);
   --dsh-line-strong: color-mix(in srgb, var(--dsh-ink) 24%, transparent);
   --dsh-press: color-mix(in srgb, var(--dsh-ink) 9%, transparent);
-  --dsh-selected-line: color-mix(in srgb, var(--dsh-blue) 35%, transparent);
-  --dsh-top: color-mix(in srgb, var(--dsh-surface) 92%, transparent);
-  --dsh-bottom: color-mix(in srgb, var(--dsh-surface) 96%, transparent);
+  --dsh-top: var(--dsh-shell-bg);
 }
 
 /*
@@ -84,8 +92,9 @@
  * for photo overlays and alerts, instead of inverting all black and white.
  */
 .dsh-shell :where(.bg-white) { background-color: var(--dsh-surface); }
-.dsh-shell :where([class~="bg-white/80"]) { background-color: var(--dsh-top); }
-.dsh-shell :where(.bg-slate-100, [class~="bg-[#eef5ff]"]) { background-color: var(--dsh-panel); }
+.dsh-shell :where([class~="bg-white/80"]) { background-color: color-mix(in srgb, var(--dsh-surface) 92%, transparent); }
+.dsh-shell :where(.bg-slate-100) { background-color: var(--dsh-panel); }
+.dsh-shell :where([class~="bg-[#eef5ff]"]) { background-color: var(--dsh-blue-soft); }
 .dsh-shell :where([class~="bg-black/[0.03]"], [class~="bg-black/5"]) { background-color: var(--dsh-panel); }
 .dsh-shell :where([class~="active:bg-black/5"]):active { background-color: var(--dsh-press); }
 .dsh-shell :where([class~="bg-black/10"], [class~="bg-black/15"], .bg-slate-400) { background-color: var(--dsh-line-strong); }
@@ -100,7 +109,7 @@
 .dsh-shell :where([class~="border-black/5"], [class~="border-black/10"], [class~="border-black/15"]) { border-color: var(--dsh-line); }
 .dsh-shell :where(.border-red-100) { border-color: var(--dsh-danger-border); }
 .dsh-shell :where([class~="border-[#0072E3]"]) { border-color: var(--dsh-blue); }
-.dsh-shell :where([class~="focus:border-[#0072E3]"], [class~="focus:border-[#0072e3]"]):focus { border-color: var(--dsh-blue); }
+.dsh-shell :where([class~="focus:border-[#0072E3]"], [class~="focus:border-[#0072e3]"]):focus { border-color: var(--dsh-line-strong); }
 .dsh-shell :where([class~="ring-black/10"]) { --tw-ring-color: var(--dsh-line); }
 .dsh-shell :where(.accent-blue-600) { accent-color: var(--dsh-blue); }
 .dsh-shell :where(.text-slate-400, .text-slate-500, .text-slate-600) { color: var(--dsh-ink-2); }
@@ -114,6 +123,11 @@
 .dsh-shell :where(input, textarea)[class~="bg-white"] { background-color: var(--dsh-input); }
 .dsh-shell :where(select)[class~="bg-white"] { background-color: var(--dsh-input); }
 .dsh-shell :where(button, a[href], input, select, textarea, summary, [tabindex]):focus-visible {
-  outline: 2px solid var(--dsh-blue);
+  outline: 2px solid var(--dsh-focus);
   outline-offset: 2px;
+}
+
+/* Editables can match :focus-visible on a tap. Preserve the caret; don't ring pointer focus. */
+.dsh-shell[data-focus-origin="pointer"] :where(button, a[href], input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: none;
 }

@@ -6,6 +6,7 @@ import { emptyCardJson } from '../../core/cards/spec';
 import { saveCardPackage } from '../../core/storage/cardRepo';
 import { db, switchDatabase } from '../../core/storage/db';
 import { useData } from '../../state/useData';
+import { recordRecentPlay } from '../../state/useRecentPlay';
 import CardListScreen from './CardListScreen';
 import { downloadBytes } from './fileUtils';
 
@@ -73,9 +74,54 @@ describe('Classic 卡片列表', () => {
     unmount();
     render(<CardListScreen />);
     await screen.findByRole('heading', { name: '晨潮' });
-    expect(names()).toEqual(['晨潮', '星桥']);
+    await waitFor(() => expect(names()).toEqual(['晨潮', '星桥']));
     fireEvent.change(screen.getByRole('searchbox', { name: '搜寻卡片' }), { target: { value: '晨' } });
     expect((screen.getByRole('button', { name: '调整顺序' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('最近游玩按游玩时间倒序，未玩过的卡保留最近更新顺序，并独立保存自定义排序', async () => {
+    const { a, b } = await seedCards();
+    for (const [id, updatedAt] of [['远山', 3], ['细雨', 4]] as const) {
+      await saveCardPackage({ json: emptyCardJson(id), texts: [], assets: [] });
+      const row = await db.cards.where('name').equals(id).first();
+      await db.cards.update(row!.id, { updatedAt });
+    }
+    await db.chats.bulkPut([[a, 'chat_a'], [b, 'chat_b']].map(([cardId, id]) => ({
+      id, cardId, title: '对话', vars: {}, promptSnapshot: '', providerId: null, modelPresetId: null,
+      currentLeafId: null, createdAt: 1, updatedAt: 1, archived: 0,
+    })));
+    const { unmount } = render(<CardListScreen />);
+    await screen.findByRole('heading', { name: '晨潮' });
+    const sort = screen.getByRole('combobox', { name: '卡片排序' }) as HTMLSelectElement;
+    await waitFor(() => expect(sort.disabled).toBe(false));
+    expect(names()).toEqual(['细雨', '远山', '星桥', '晨潮']);
+
+    fireEvent.change(sort, { target: { value: 'custom' } });
+    fireEvent.click(screen.getByRole('button', { name: '调整顺序' }));
+    fireEvent.click(screen.getByRole('button', { name: '上移：晨潮' }));
+    fireEvent.click(screen.getByRole('button', { name: '完成排序' }));
+    expect(names()).toEqual(['细雨', '远山', '晨潮', '星桥']);
+
+    expect(screen.getByRole('option', { name: '最近游玩' })).toBeTruthy();
+    fireEvent.change(screen.getByRole('combobox', { name: '卡片排序' }), { target: { value: 'play' } });
+    expect(screen.queryByRole('button', { name: '调整顺序' })).toBeNull();
+    expect(names()).toEqual(['细雨', '远山', '星桥', '晨潮']);
+    await act(async () => {
+      await recordRecentPlay(b, 'chat_b', 1000);
+      await recordRecentPlay(a, 'chat_a', 2000);
+    });
+    await waitFor(() => expect(names()).toEqual(['晨潮', '星桥', '细雨', '远山']));
+    await act(async () => { await recordRecentPlay(b, 'chat_b', 3000); });
+    await waitFor(() => expect(names()).toEqual(['星桥', '晨潮', '细雨', '远山']));
+
+    unmount();
+    render(<CardListScreen />);
+    await screen.findByRole('heading', { name: '晨潮' });
+    const reopened = screen.getByRole('combobox', { name: '卡片排序' }) as HTMLSelectElement;
+    await waitFor(() => expect(reopened.value).toBe('play'));
+    await waitFor(() => expect(names()).toEqual(['星桥', '晨潮', '细雨', '远山']));
+    fireEvent.change(reopened, { target: { value: 'custom' } });
+    expect(names()).toEqual(['细雨', '远山', '晨潮', '星桥']);
   });
 
   it('多选只导出选中卡片，每张在总 ZIP 内仍是可单独导入的完整卡片包', async () => {

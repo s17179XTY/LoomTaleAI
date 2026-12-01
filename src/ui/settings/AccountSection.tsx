@@ -34,6 +34,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
   const quota = useSync((s) => s.quota);
   const lastSyncAt = useSync((s) => s.lastSyncAt);
   const message = useSync((s) => s.message);
+  const syncing = status === 'syncing';
   const pendingChoice = useSync((s) => s.pendingChoice);
   const refresh = useSync((s) => s.refresh);
 
@@ -191,7 +192,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
 
   /**
    * 两边都有资料时的取舍（登录后 status === 'needs-choice'）。
-   * 必须在 pull 之前问：pull 一跑，本地那份就被盖掉了。
+   * 在首次传输前选择方向，保留未上传内容及冲突副本。
    */
   if (status === 'needs-choice') {
     return (
@@ -203,7 +204,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
             <div className="rounded-xl bg-amber-50 px-3 py-2 text-[12px] leading-relaxed text-amber-700">
               本机有 {pendingChoice?.localRows ?? '若干'} 笔还没推上去的改动，云端已用
               {' '}{formatBytes(pendingChoice?.cloudBytes ?? 0)}。
-              两边内容不一样，需要你决定保留哪一边（这一步不能自动猜）。
+              请选择这轮同步从哪一边开始。
             </div>
             <button
               type="button"
@@ -211,7 +212,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
               className="dsh-btn w-full py-2.5 text-[13px]"
               onClick={() => void run(() => useSync.getState().resolveConflictChoice('cloud', seams))}
             >
-              以云端为准（这台装置的资料会被覆盖）
+              先拉取云端（不上传本机改动）
             </button>
             <button
               type="button"
@@ -219,7 +220,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
               className="dsh-btn-ghost w-full py-2.5 text-[13px]"
               onClick={() => void run(() => useSync.getState().resolveConflictChoice('local', seams))}
             >
-              以本机为准（会覆盖云端）
+              先上传本机（保留冲突副本）
             </button>
             <button
               type="button"
@@ -229,8 +230,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
               先不同步
             </button>
             <div className="text-[11px] leading-relaxed text-slate-400">
-              「以本机为准」会先给本机拍一份快照，再拉一遍云端（拿到版本号），最后用快照盖回去并推上去 ——
-              过程中不会丢掉任何一边还没备份的内容；真的担心就先「导出全部数据」。
+              只拉取不会丢弃本机待上传改动。如果同一笔资料有冲突，会留副本供核对；也可以先导出备份。
             </div>
           </div>
         </section>
@@ -245,6 +245,11 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
    * status === 'error' 時只要 unlocked 也照樣顯示面板 —— 那才是真正的同步錯誤。
    */
   if (username && unlocked) {
+    const summary = syncing ? '同步中…'
+      : status === 'error' ? '同步未完成'
+        : status === 'partial' ? '部分同步'
+          : pending > 0 ? pending + ' 笔待同步'
+            : lastSyncAt ? '上次完成' : '等待同步';
     const used = quota?.used ?? 0;
     const limit = quota?.limit ?? 0;
     // quota 還沒拉回來時不要顯示「0 B / 1 B」那種假數字
@@ -259,7 +264,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
               <div className="min-w-0">
                 <div className="truncate text-[13px] font-medium text-slate-700">{username}</div>
                 <div className="text-[11px] text-slate-400">
-                  {status === 'syncing' ? '同步中…' : pending > 0 ? `${pending} 笔待同步` : '已同步'} · {formatTime(lastSyncAt)}
+                  {summary} · {formatTime(lastSyncAt)}
                 </div>
               </div>
               <span className={`text-[11px] ${status === 'error' ? 'text-red-500' : 'text-[#34c759]'}`}>
@@ -277,23 +282,32 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
               </div>
             </div>
 
-            {message && <div className="rounded-xl bg-black/5 px-3 py-2 text-[12px] text-slate-600">{message}</div>}
+            <div role="status" aria-live="polite" aria-atomic="true">
+              {message && <div className="rounded-xl bg-black/5 px-3 py-2 text-[12px] text-slate-600">{message}</div>}
+            </div>
             <ConflictPanel />
 
             <DevicesPanel seams={seams} />
 
             <div className="flex gap-2">
-              <button type="button" disabled={busy} className="dsh-btn flex-1 py-2.5 text-[13px]"
-                onClick={() => void run(() => useSync.getState().runSync(seams, { askIfBothSides: true }))}>
-                {busy ? '同步中…' : '立即同步'}
-              </button>
-              <button type="button" className="rounded-xl border border-black/10 px-4 py-2 text-[13px] text-slate-500"
+              {syncing ? (
+                <button type="button" className="dsh-btn-ghost flex-1 py-2.5 text-[13px]"
+                  onClick={() => useSync.getState().cancelSync()}>
+                  停止同步
+                </button>
+              ) : (
+                <button type="button" disabled={busy} className="dsh-btn flex-1 py-2.5 text-[13px]"
+                  onClick={() => void run(() => useSync.getState().runSync(seams, { askIfBothSides: true }))}>
+                  立即同步
+                </button>
+              )}
+              <button type="button" disabled={syncing || busy} className="rounded-xl border border-black/10 px-4 py-2 text-[13px] text-slate-500"
                 onClick={() => void run(() => useSync.getState().logout())}>
                 退出登录
               </button>
             </div>
 
-            <button type="button" className="w-full rounded-xl border border-black/10 py-2 text-[12px] text-slate-500"
+            <button type="button" disabled={syncing} className="w-full rounded-xl border border-black/10 py-2 text-[12px] text-slate-500"
               onClick={() => { setPasswordOpen((v) => !v); setLocalError(null); }}>
               {passwordOpen ? '收起' : '修改密码'}
             </button>
@@ -306,7 +320,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
                 <input className={inputClass} type="password" placeholder="再输一次新密码" value={nextPw2}
                   onChange={(e) => setNextPw2(e.target.value)} />
                 {localError && <div className="text-[12px] text-red-500">{localError}</div>}
-                <button type="button" disabled={busy} className="dsh-btn w-full py-2.5 text-[13px]"
+                <button type="button" disabled={syncing || busy} className="dsh-btn w-full py-2.5 text-[13px]"
                   onClick={() => void onChangePassword()}>
                   {busy ? '处理中…' : '确认修改'}
                 </button>
@@ -333,7 +347,7 @@ export default function AccountSection({ seams = {} }: { seams?: SyncSeams }) {
                   <div className="flex gap-2">
                     <button
                       type="button"
-                      disabled={busy || deleteConfirm.trim().toLowerCase() !== username}
+                      disabled={syncing || busy || deleteConfirm.trim().toLowerCase() !== username}
                       className="flex-1 rounded-xl bg-red-500 py-2 text-[12px] font-semibold text-white disabled:opacity-40"
                       onClick={() => void onDeleteAccount()}
                     >

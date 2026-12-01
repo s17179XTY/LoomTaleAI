@@ -6,16 +6,17 @@ import type {
 } from './types';
 
 /** 待推送佇列：主鍵是 [kind+id]，所以同一筆改十次也只留一筆 */
-export interface OutboxRecord { kind: string; id: string; deleted: 0 | 1; queuedAt: number }
+export interface OutboxRecord { kind: string; id: string; deleted: 0 | 1; queuedAt: number; changeId?: string }
 export interface SyncStateRecord { key: string; value: string }
 /**
  * 每筆記錄已同步到第幾個版本。
  * 刻意**不放在記錄本身**（例如 row.__rev）：App 的正常寫入是整筆覆蓋，
  * 會把附加欄位一起抹掉，於是第二次推送就誤判成衝突。放獨立表就沒這問題。
  */
-export interface SyncRevRecord { kind: string; id: string; rev: number }
+export interface SyncRevRecord { kind: string; id: string; rev: number; nonce?: string }
 export interface ConflictRecord {
   seq?: number; kind: string; id: string; rev: number; updatedAt: number; ciphertext: string; detectedAt: number;
+  blobRef?: string;
 }
 export interface BlobStateRecord {
   blobId: string;

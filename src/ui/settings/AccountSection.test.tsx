@@ -4,6 +4,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import AccountSection from './AccountSection';
 import { makeFakeServer, makeWorkerEnv, seedInvite } from '../../test/fake-server';
 import { TEST_KDF } from '../../core/sync/kdf';
+import { encryptEnvelope } from '../../core/sync/envelope';
 import { saveTokens, saveUsername, saveKdf } from '../../core/sync/session';
 import { switchDatabase, DEFAULT_DB_NAME, db } from '../../core/storage/db';
 import { useSync, __resetSyncMemoryForTest } from '../../state/useSync';
@@ -119,7 +120,24 @@ describe('AccountSection', () => {
     expect(screen.getByText(/API Key 只存在本机/)).toBeTruthy();
 
     fireEvent.click(screen.getByText('立即同步'));
-    await waitFor(() => expect(screen.getByText(/已同步|笔待同步/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/上次完成|笔待同步/)).toBeTruthy());
+  });
+
+  it('上传挂起时持续显示阶段，停止后显示未完成并保留队列', async () => {
+    await useSync.getState().register({ username: 'alice', inviteCode: INVITE, password: 'pw-123456', ...seams, fetchImpl: server });
+    await db.settings.put({ key: 'cancel-regression', value: 'keep' });
+    const fetchImpl: typeof fetch = (input, init) => String(input).includes('/api/sync/push')
+      ? new Promise(() => {})
+      : server(input, init);
+    render(<AccountSection seams={{ ...seams, fetchImpl }} />);
+    fireEvent.click(screen.getByRole('button', { name: '立即同步' }));
+    const progress = screen.getByRole('status');
+    expect(progress.textContent).toContain('正在准备同步');
+    await waitFor(() => expect(progress.textContent).toContain('正在上传本机改动'));
+    fireEvent.click(screen.getByRole('button', { name: '停止同步' }));
+    await waitFor(() => expect(progress.textContent).toContain('已停止同步'));
+    expect(screen.queryByText(/已同步 ·/)).toBeNull();
+    expect(await db.syncOutbox.get(['setting', 'cancel-regression'])).toBeTruthy();
   });
 
   it('重新载入后进入 locked 状态：要求输入密码解锁', async () => {
@@ -205,6 +223,54 @@ describe('AccountSection', () => {
     fireEvent.click(screen.getByText('全部丢弃'));
     await waitFor(async () => expect(await db.syncConflicts.count()).toBe(0));
     expect(useSync.getState().conflicts).toBe(0);
+  });
+
+  it('旧有冲突副本显示归属对话、内容角色、原始时间和同步发现时间', async () => {
+    await useSync.getState().register({ username: 'copy_ui', inviteCode: INVITE, password: 'pw-123456', ...seams, fetchImpl: server });
+    const dek = useSync.getState().currentDek()!;
+    const createdAt = Date.parse('2025-09-03T08:01:02Z');
+    const updatedAt = Date.parse('2025-09-04T09:00:00Z');
+    const detectedAt = Date.parse('2025-09-05T09:00:00Z');
+    const data = { id: 'm_demo', chatId: 'chat_demo', role: 'user', raw: '图书馆里的约定', createdAt };
+    await db.chats.put({
+      id: 'chat_demo', cardId: 'card_demo', title: '钟楼之夜', createdAt, updatedAt,
+      archived: 0, vars: {}, promptSnapshot: '', currentLeafId: 'm_demo', providerId: null, modelPresetId: null,
+    });
+    await db.syncConflicts.add({
+      kind: 'message', id: 'm_demo', rev: 2, updatedAt, detectedAt,
+      ciphertext: await encryptEnvelope(dek, 'message', data.id, { v: 1, rev: 2, updatedAt, deviceId: 'demo', data }),
+    });
+    useSync.setState({ conflicts: 1 });
+    renderSection();
+    fireEvent.click(screen.getByRole('button', { name: '查看' }));
+    expect(await screen.findByText('钟楼之夜')).toBeTruthy();
+    expect(screen.getByText('玩家讯息')).toBeTruthy();
+    expect(screen.getByText('图书馆里的约定')).toBeTruthy();
+    const dates = Array.from(document.querySelectorAll('time')).map((time) => time.dateTime);
+    expect(dates).toEqual(expect.arrayContaining([
+      new Date(createdAt).toISOString(), new Date(detectedAt).toISOString(),
+    ]));
+  });
+
+  it('取回旧副本时以目前同步版本为基底，不把版本号倒退', async () => {
+    await useSync.getState().register({ username: 'restore_ui', inviteCode: INVITE, password: 'pw-123456', ...seams, fetchImpl: server });
+    const dek = useSync.getState().currentDek()!;
+    const updatedAt = Date.parse('2025-10-01T10:00:00Z');
+    await db.settings.put({ key: 'story-mode', value: '现行版本' });
+    await db.syncRev.put({ kind: 'setting', id: 'story-mode', rev: 8 });
+    await db.syncConflicts.add({
+      kind: 'setting', id: 'story-mode', rev: 2, updatedAt, detectedAt: updatedAt,
+      ciphertext: await encryptEnvelope(dek, 'setting', 'story-mode', {
+        v: 1, rev: 2, updatedAt, deviceId: 'demo', data: { key: 'story-mode', value: '先前版本' },
+      }),
+    });
+    useSync.setState({ conflicts: 1 });
+    renderSection();
+    fireEvent.click(screen.getByRole('button', { name: '查看' }));
+    fireEvent.click(await screen.findByRole('button', { name: '用这一版覆盖回去' }));
+    await waitFor(() => expect(useSync.getState().conflicts).toBe(0));
+    expect((await db.settings.get('story-mode'))?.value).toBe('先前版本');
+    expect((await db.syncRev.get(['setting', 'story-mode']))?.rev).toBe(8);
   });
 
   it('修改密码：成功后弹出新的恢复码，并能用新密码解锁', async () => {

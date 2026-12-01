@@ -1,11 +1,12 @@
 /// <reference types="node" />
-import { describe, it, expect, beforeEach } from 'vitest';
-import { useSync } from './useSync';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { __resetSyncMemoryForTest, useSync } from './useSync';
 import { useData } from './useData';
 import { makeFakeServer, makeWorkerEnv, seedInvite } from '../test/fake-server';
 import { loadTokens, loadUsername, saveKdf, saveTokens, saveUsername } from '../core/sync/session';
 import { currentDbName, db, DEFAULT_DB_NAME, switchDatabase } from '../core/storage/db';
 import { TEST_KDF } from '../core/sync/kdf';
+import { clearLocalData } from '../core/storage/reset';
 
 const INVITE = 'INV-UI';
 const BASE = 'https://api.test';
@@ -18,7 +19,11 @@ beforeEach(async () => {
   server = makeFakeServer(env);
   saveTokens(null);
   saveUsername(null);
+  __resetSyncMemoryForTest();
+  await switchDatabase('dsh-roleplay@alice');
+  await clearLocalData();
   await switchDatabase(DEFAULT_DB_NAME);
+  await clearLocalData();
   useSync.setState({
     username: null, status: 'signed-out', unlocked: false, pending: 0, conflicts: 0, quota: null, lastSyncAt: null, message: null,
   });
@@ -75,6 +80,69 @@ describe('useSync', () => {
     expect(useSync.getState().pending).toBe(0);
     expect(useSync.getState().quota?.limit).toBeGreaterThan(0);
     expect(useSync.getState().lastSyncAt).toBeGreaterThan(0);
+    expect(useSync.getState().status).toBe('idle');
+  });
+
+  it('点击后立即进入准备状态，随后报告上传、拉取、素材阶段并给出明确回执', async () => {
+    await useSync.getState().register({ username: 'alice', inviteCode: INVITE, password: 'pw-123', ...seams() });
+    await db.settings.put({ key: 'sync-progress', value: '1' });
+    const steps: string[] = [];
+    const unsubscribe = useSync.subscribe((state) => { if (state.message) steps.push(state.message); });
+    try {
+      const task = useSync.getState().runSync(seams());
+      expect(useSync.getState()).toMatchObject({ status: 'syncing', message: expect.stringMatching(/准备|上传/) });
+      await task;
+      expect(steps.join('|')).toMatch(/准备.*上传.*拉取.*素材/);
+      expect(useSync.getState().message).toContain('已上传 1 笔');
+      await useSync.getState().runSync(seams());
+      expect(useSync.getState().message).toContain('没有需要同步的新改动');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('本轮超时不再一直转圈；已确认的提交和未发送的资料分别保留', async () => {
+    await useSync.getState().register({ username: 'alice', inviteCode: INVITE, password: 'pw-123', ...seams() });
+    await db.settings.put({ key: 'sent-before-timeout', value: '1' });
+    const fetchImpl: typeof fetch = (req, init) => String(req).includes('/api/sync/pull')
+      ? new Promise(() => {})
+      : server(req, init);
+    const task = useSync.getState().runSync({ ...seams(), fetchImpl, syncDeadlineMs: 150 });
+    await vi.waitFor(() => expect(useSync.getState().message).toContain('拉取'), { timeout: 130, interval: 5 });
+    await db.settings.put({ key: 'changed-during-sync', value: 'still-local' });
+    await task;
+    expect(useSync.getState()).toMatchObject({ status: 'partial', pending: 1 });
+    expect(useSync.getState().message).toContain('已上传 1 笔');
+    expect(useSync.getState().message).toContain('时限');
+    expect(await db.syncOutbox.get(['setting', 'sent-before-timeout'])).toBeUndefined();
+    expect(await db.syncOutbox.get(['setting', 'changed-during-sync'])).toBeTruthy();
+  }, 600);
+
+  it('普通 503 不是容量超限或免费额度用完；不能伪报成功', async () => {
+    await useSync.getState().register({ username: 'alice', inviteCode: INVITE, password: 'pw-123', ...seams() });
+    const fetchImpl: typeof fetch = async () => new Response('{"code":"unavailable"}', { status: 503 });
+    await useSync.getState().runSync({ ...seams(), fetchImpl });
+    expect(useSync.getState()).toMatchObject({ status: 'error', message: expect.stringContaining('同步未完成') });
+    expect(useSync.getState().message).not.toContain('额度用完');
+    expect(useSync.getState().message).not.toContain('額度用完');
+  });
+
+  it('已经同步过的装置手动同步只推增量，不再选整库或请求 /api/me', async () => {
+    await useSync.getState().register({ username: 'alice', inviteCode: INVITE, password: 'pw-123', ...seams() });
+    await db.settings.put({ key: 'already-in-cloud', value: '1' });
+    await useSync.getState().runSync(seams());
+    await db.settings.put({ key: 'dirty-only', value: '2' });
+
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push(new URL(String(input)).pathname);
+      if (new URL(String(input)).pathname === '/api/sync/push') {
+        expect(JSON.parse(String(init?.body)).records.map((row: { id: string }) => row.id)).toEqual(['dirty-only']);
+      }
+      return server(input, init);
+    };
+    await useSync.getState().runSync({ ...seams(), fetchImpl }, { askIfBothSides: true });
+    expect(calls).toEqual(['/api/sync/push', '/api/sync/pull']);
     expect(useSync.getState().status).toBe('idle');
   });
 
@@ -276,19 +344,23 @@ describe('useSync', () => {
       expect((await db.settings.get('fromB'))?.value).toBe('B');
     });
 
-    it('选「以云端为准」→ 拉下云端的资料，状态回到 idle', async () => {
+    it('选先拉取云端不会将本机待同步资料上传，保留本机与云端', async () => {
       await seedUnsyncedLocal();
       await useSync.getState().login({ username: 'alice', password: 'pw-123', ...seams() });
       expect(useSync.getState().status).toBe('needs-choice');
 
       await useSync.getState().resolveConflictChoice('cloud', seams());
 
-      expect(useSync.getState().status).toBe('idle');
+      expect(useSync.getState().status).toBe('partial');
       expect(useSync.getState().pendingChoice).toBeNull();
+      expect(useSync.getState().message).toContain('未上传');
       expect((await db.settings.get('fromA'))?.value).toBe('A');
+      expect((await db.settings.get('fromB'))?.value).toBe('B');
+      expect(await db.syncOutbox.get(['setting', 'fromB'])).toBeTruthy();
+      expect(await env.DB.prepare("SELECT id FROM records WHERE kind = 'setting' AND id = 'fromB'").first()).toBeNull();
     });
 
-    it('选「以本机为准」→ 走「快照 → 拉 → 覆盖 → 推」四步，本机那份最后出现在云端', async () => {
+    it('先上传本机：本机资料出现在云端，不删除仅在云端的记录', async () => {
       await seedUnsyncedLocal();
       await useSync.getState().login({ username: 'alice', password: 'pw-123', ...seams() });
       expect(useSync.getState().status).toBe('needs-choice');
@@ -301,6 +373,7 @@ describe('useSync', () => {
       const pushed = await env.DB.prepare("SELECT id FROM records WHERE kind = 'setting' AND id = 'fromB'")
         .first<{ id: string }>();
       expect(pushed?.id).toBe('fromB');
+      expect(await env.DB.prepare("SELECT id FROM records WHERE kind = 'setting' AND id = 'fromA'").first('id')).toBe('fromA');
     });
 
     it('同一台装置重新登入（有游标）不会被问第二次', async () => {

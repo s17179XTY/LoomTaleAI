@@ -7,6 +7,7 @@ import { exportDshPng, importAnyPng, MAX_PNG_CARD_BYTES } from '../../core/cards
 import { useNav } from '../../state/useNav';
 import { useSession } from '../../state/useSession';
 import { useData } from '../../state/useData';
+import { useRecentPlay } from '../../state/useRecentPlay';
 import { downloadBytes, readFileBytes } from './fileUtils';
 import { useAssetUrl } from './useAssetUrl';
 import { CardReorder, LibraryIcon as Icon } from './CardLibraryControls';
@@ -110,14 +111,24 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
   const setTab = useNav((s) => s.setTab);
   const openEditor = useNav((s) => s.openEditor);
   const showToast = useNav((s) => s.showToast);
+  const { visits } = useRecentPlay();
 
   const cards = loaded ?? EMPTY_CARDS;
   const normalizedQuery = normalizeCardQuery(query);
   const cardIndex = useMemo(() => new Map(cards.map((card) => [card.id, card])), [cards]);
   const customOrder = useMemo(() => orderedCardIds(cards, preferences?.order ?? []), [cards, preferences]);
-  const orderedCards = useMemo(() => preferences?.sort === 'custom'
-    ? customOrder.flatMap((id) => cardIndex.get(id) ?? []) : cards,
-  [cardIndex, cards, customOrder, preferences]);
+  const orderedCards = useMemo(() => {
+    if (preferences?.sort === 'custom') return customOrder.flatMap((id) => cardIndex.get(id) ?? []);
+    if (preferences?.sort === 'play') {
+      return [...cards].sort((a, b) => {
+        const left = visits[a.id]?.playedAt ?? -Infinity;
+        const right = visits[b.id]?.playedAt ?? -Infinity;
+        // 相同或从未游玩时，稳定保留卡片的最近更新顺序。
+        return left === right ? 0 : right - left;
+      });
+    }
+    return cards;
+  }, [cardIndex, cards, customOrder, preferences?.sort, visits]);
   const visibleCards = useMemo(() => orderedCards.filter((card) => matchesCardQuery(card, normalizedQuery)), [orderedCards, normalizedQuery]);
   const selectedCards = useMemo(() => orderedCards.filter((card) => selection.has(card.id)), [selection, orderedCards]);
   const allVisibleSelected = visibleCards.length > 0 && visibleCards.every((card) => selection.has(card.id));
@@ -333,8 +344,12 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
               <div className="dsh-chip card-library-sort">
                 <Icon icon="sort" />
                 <select aria-label="卡片排序" value={preferences?.sort ?? 'recent'} disabled={busy || !loaded || !preferences}
-                  onChange={(e) => changeSort(e.target.value === 'custom' ? 'custom' : 'recent')}>
+                  onChange={(event) => {
+                    const sort = event.target.value;
+                    changeSort(sort === 'custom' || sort === 'play' ? sort : 'recent');
+                  }}>
                   <option value="recent">最近更新</option>
+                  <option value="play">最近游玩</option>
                   <option value="custom">自定义</option>
                 </select>
                 <Icon icon="chevron" />
@@ -354,7 +369,7 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
         )}
       </header>
 
-      <main ref={listRef} className="card-library-list">
+      <main ref={listRef} className="card-library-list" data-reordering={mode === 'reorder' || undefined}>
         {loadError && (
           <div className="card-library-empty" data-motion="status">
             <p role="alert">暂时无法读取卡片。</p>

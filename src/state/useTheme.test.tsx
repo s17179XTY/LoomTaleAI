@@ -5,7 +5,7 @@ import { act, renderHook } from '@testing-library/react';
 import { THEME_MODE_KEY, useBindTheme, useTheme } from './useTheme';
 
 const darkMedia = '(prefers-color-scheme: dark)';
-const lightColor = '#F3F6FB';
+const lightColor = '#FFFFFF';
 const darkColor = '#0D0D0D';
 
 function systemColor(dark: boolean) {
@@ -117,14 +117,16 @@ describe('Classic 的主题偏好', () => {
       'chat-user-top': '#343434', 'chat-user-bottom': '#2A2A2A', 'ink-2': '#B8B8B8',
     };
     for (const [name, value] of Object.entries(expected)) expect(token(dark, name), name).toBe(value);
-    expect(token(light, 'bg')).toBe(lightColor);
-    expect(token(light, 'blue')).toBe('#1761BC');
+    expect(token(light, 'shell-bg')).toBe(lightColor);
+    expect(token(light, 'bg')).toBe('#F2F2F7');
+    expect(token(light, 'blue')).toBe('#0072E3');
   });
 
   it('首次载入就能选对已保存的配色，不必等待 React', () => {
     const html = readFileSync('index.html', 'utf8');
     const bootstrap = html.match(/<script id="dsh-theme-init">([\s\S]*?)<\/script>/)?.[1];
     expect(bootstrap).toBeTruthy();
+    expect(html).not.toMatch(/name="apple-mobile-web-app-status-bar-style"/);
     const attrs: Record<string, string> = {};
     const meta = { content: '' };
     const matchMedia = vi.fn(() => ({ matches: true }));

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import PlayScreen from './play/PlayScreen';
 import CardListScreen from './cards/CardListScreen';
 import CardEditorScreen from './cards/CardEditorScreen';
@@ -15,6 +15,20 @@ const TABS: { key: 'cards' | 'play' | 'settings'; label: string; icon: string }[
   { key: 'settings', label: '设置', icon: '⚙️' },
 ];
 
+const tapAnimations = new WeakMap<HTMLButtonElement, Animation>();
+function playTapFeedback(event: MouseEvent<HTMLDivElement>) {
+  const button = event.target instanceof Element ? event.target.closest('button') : null;
+  if (!button || button.disabled || button.classList.contains('card-library-grip') ||
+      button.getAttribute('aria-disabled') === 'true' || typeof button.animate !== 'function' ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  tapAnimations.get(button)?.cancel();
+  const animation = button.animate(
+    [{ scale: '1' }, { scale: '.93', offset: .35 }, { scale: '1' }],
+    { duration: 180, easing: 'ease-out' },
+  );
+  tapAnimations.set(button, animation);
+}
+
 export default function AppShell() {
   const tab = useNav((s) => s.tab);
   const editorOpen = useNav((s) => s.editorOpen);
@@ -23,7 +37,22 @@ export default function AppShell() {
   const toast = useNav((s) => s.toast);
   const refreshSync = useSync((s) => s.refresh);
   const [fontScale] = useSetting('fontScale', '16');
+  const [restoredDatabase, setRestoredDatabase] = useState(false);
+  const shellRef = useRef<HTMLDivElement>(null);
   useBindTheme();
+
+  useEffect(() => {
+    const pointer = () => { if (shellRef.current) shellRef.current.dataset.focusOrigin = 'pointer'; };
+    const keyboard = (event: KeyboardEvent) => {
+      if (event.key === 'Tab' && shellRef.current) shellRef.current.dataset.focusOrigin = 'keyboard';
+    };
+    document.addEventListener('pointerdown', pointer, true);
+    document.addEventListener('keydown', keyboard, true);
+    return () => {
+      document.removeEventListener('pointerdown', pointer, true);
+      document.removeEventListener('keydown', keyboard, true);
+    };
+  }, []);
 
   /**
    * 啟動時就跑一次登入狀態檢查。
@@ -31,7 +60,11 @@ export default function AppShell() {
    * 否則重新載入頁面後看到的是未登入那一份資料，使用者會以為同步過的資料全沒了。
    */
   useEffect(() => {
-    refreshSync();
+    let active = true;
+    void Promise.resolve(refreshSync()).finally(() => {
+      if (active) setRestoredDatabase(true);
+    });
+    return () => { active = false; };
   }, [refreshSync]);
 
   // 正文字号全局生效：设置页点一下，聊天里的气泡与折叠面板立刻变
@@ -43,9 +76,11 @@ export default function AppShell() {
     tab === key && !editorOpen;
 
   return (
-    <div className="dsh-shell">
+    <div className="dsh-shell" ref={shellRef} onClickCapture={playTapFeedback}>
       <div key={editorOpen ? 'editor' : tab} data-motion="page" className="min-h-0 flex-1">
-        {editorOpen ? (
+        {!restoredDatabase ? (
+          <div role="status" className="p-4 text-[13px] text-slate-500">正在打开本机资料…</div>
+        ) : editorOpen ? (
           <CardEditorScreen cardId={editingCardId} />
         ) : tab === 'cards' ? (
           <CardListScreen />

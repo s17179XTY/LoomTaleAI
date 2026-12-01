@@ -145,7 +145,7 @@ describe('blob 端點（KV）', () => {
     expect(Array.from(after)).toEqual(Array.from(before));
   });
 
-  it('超過 8 MiB 被拒（413）', async () => {
+  it('超过 16 MiB 加密素材上限被拒（413）', async () => {
     const res = await handlePutBlob(env, USER, 'blob_big', new ArrayBuffer(MAX_BLOB_BYTES + 1), 1000);
     expect(res.status).toBe(413);
     expect(res.body.code).toBe('blob_too_large');

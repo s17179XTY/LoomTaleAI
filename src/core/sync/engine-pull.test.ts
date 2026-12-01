@@ -95,6 +95,21 @@ describe('engine pull / syncNow', () => {
     expect(await pushPending({ db: dbB, client, dek, deviceId: 'dev_b' })).toEqual({ pushed: 1, conflicts: 0 });
   });
 
+  it('一页内同一笔重复修订只应用最后一版，自己刚推的版本不重写', async () => {
+    const { client, dek } = await account();
+    const dbA = await device(`pull-repeat-a-${rnd()}`);
+    const dbB = await device(`pull-repeat-b-${rnd()}`);
+    const a = { db: dbA, client, dek, deviceId: 'a' };
+    const b = { db: dbB, client, dek, deviceId: 'b' };
+    for (let rev = 1; rev <= 5; rev++) {
+      await dbA.settings.put({ key: 'theme', value: String(rev) });
+      await pushPending(a);
+    }
+    expect((await pullChanges(a)).applied).toBe(0);
+    expect((await pullChanges(b)).applied).toBe(1);
+    expect((await dbB.settings.get('theme'))?.value).toBe('5');
+  });
+
   it('游標增量：第二次拉取不會重覆套用', async () => {
     const { client, dek } = await account();
     const dbA = await device(`pull-f-${rnd()}`);

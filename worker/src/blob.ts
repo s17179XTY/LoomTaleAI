@@ -1,9 +1,14 @@
 import { fail, ok, type ApiReply } from './http';
 import { consumeQuota } from './auth';
 import type { Env } from './types';
+import { MAX_SYNC_BLOB_BYTES } from '../../src/core/sync/limits';
 
-/** KV 單值上限是 25 MiB，我們自己收在 8 MiB（spec §6.4） */
-export const MAX_BLOB_BYTES = 8388608;
+/** KV 单值上限 25 MiB；留出服务端内存余量，不把上限直接放到 KV 极限。 */
+export const MAX_BLOB_BYTES = MAX_SYNC_BLOB_BYTES;
+
+export function blobTooLarge(): ApiReply {
+  return fail(413, 'blob_too_large', '单个素材超过同步上限（16 MiB 加密前上限）。');
+}
 
 /** key 一律帶 userId 前綴：不做跨帳號去重，否則「兩人有同一個檔案」會從 key 洩漏 */
 export function blobKey(userId: string, blobId: string): string {
@@ -30,7 +35,7 @@ export async function handlePutBlob(
   replace = false,
 ): Promise<ApiReply> {
   const size = bytes.byteLength;
-  if (size > MAX_BLOB_BYTES) return fail(413, 'blob_too_large', '單檔超過 8 MiB');
+  if (size > MAX_BLOB_BYTES) return blobTooLarge();
   if (size === 0) return fail(400, 'blob_empty', '空檔案不需要上傳');
   if (!blobId) return fail(400, 'bad_blob_id', '缺少 blob id');
 

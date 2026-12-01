@@ -1,22 +1,29 @@
-import type { DshDB } from '../storage/db';
+import type { ConflictRecord, DshDB, SyncRevRecord } from '../storage/db';
 import { CHAT_IMAGE_ASSET_PREFIX } from '../storage/chatImages';
-import { decryptEnvelope, encryptEnvelope, type Envelope } from './envelope';
-import { keyOf, mergeRemoteRow, SYNC_TABLES, sanitizeForSync, type SyncKind } from './kinds';
-import { clearOutbox, setApplyingRemote, takeOutbox, type OutboxEntry } from './outbox';
+import { decryptEnvelope, encryptEnvelope, envelopeNonce, type Envelope } from './envelope';
+import { mergeRemoteRow, SYNC_TABLES, sanitizeForSync, type SyncKind } from './kinds';
+import { applyWithoutOutbox, clearOutbox, takeOutbox, type OutboxEntry } from './outbox';
 import {
   ensureBlobLocal, ensureBlobUploaded, MAX_BLOB_BATCH, migrateBlobKeys, needsBlob, plaintextOf,
 } from './blobs';
-import type { PulledRecord, SyncClient } from './client';
+import { SyncApiError, type PulledRecord, type PushPayload, type PushReceipts, type SyncClient } from './client';
+import { MAX_SYNC_ROW_BYTES } from './limits';
 
 export interface EngineContext {
   db: DshDB;
   client: SyncClient;
   dek: CryptoKey;
   deviceId: string;
+  signal?: AbortSignal;
 }
 
-/** 與 worker 的 MAX_PUSH_BATCH 對齊：超過就會被伺服器拒收 */
-export const PUSH_BATCH = 20;
+/** 小批次也能在旧 worker 或回滚时落在免费 D1 调用预算内。旧客户端仍可提交每批 20 笔。 */
+export const PUSH_BATCH = 8;
+const MAX_PUSH_BATCHES = 30;
+const PULL_PAGE_SIZE = 40;
+const OUTBOX_RESUME_KEY = 'outboxResume';
+
+type PushBlock = 'blob_too_large' | 'row_too_large' | 'quota_exceeded';
 
 export async function getSyncState(ctx: EngineContext): Promise<{ cursor: number; deviceId: string }> {
   const stored = await ctx.db.syncState.get('deviceId');
@@ -47,8 +54,22 @@ export async function getRev(db: DshDB, kind: SyncKind, id: string): Promise<num
   return row?.rev ?? 0;
 }
 
-export async function setRev(db: DshDB, kind: SyncKind, id: string, rev: number): Promise<void> {
-  await db.syncRev.put({ kind, id, rev });
+function syncKey(kind: string, id: string): string {
+  return `${kind}|${id}`;
+}
+
+function sameEnvelope(known: SyncRevRecord | undefined, rev: number | undefined, nonce: string): boolean {
+  return Boolean(known && known.rev === rev && known.nonce === nonce);
+}
+
+/** ID 与版本号可在删除后重用，只去掉完全相同的那份密文。 */
+async function saveConflict(db: DshDB, copy: ConflictRecord): Promise<boolean> {
+  const exists = await db.syncConflicts.where('id').equals(copy.id)
+    .filter((row) => row.kind === copy.kind && row.rev === copy.rev && row.ciphertext === copy.ciphertext)
+    .first();
+  if (exists) return false;
+  await db.syncConflicts.add(copy);
+  return true;
 }
 
 /**
@@ -58,15 +79,24 @@ export async function setRev(db: DshDB, kind: SyncKind, id: string, rev: number)
  */
 export async function pushPending(
   ctx: EngineContext,
-  opts: { batch?: number } = {},
+  opts: {
+    batch?: number;
+    entries?: OutboxEntry[];
+    onBlocked?: (reason: PushBlock, error: SyncApiError) => void;
+    onUploadBlob?: () => void;
+    onUploadRows?: () => void;
+    onAccepted?: (count: number) => void;
+  } = {},
 ): Promise<{ pushed: number; conflicts: number }> {
-  const entries = await takeOutbox(opts.batch ?? PUSH_BATCH, ctx.db);
+  const entries = opts.entries ?? await takeOutbox(opts.batch ?? PUSH_BATCH, ctx.db);
   if (entries.length === 0) return { pushed: 0, conflicts: 0 };
 
-  const payloadRecords: Array<Record<string, unknown>> = [];
+  const payloadRecords: PushPayload['records'] = [];
   const sent: OutboxEntry[] = [];
+  const sentData = new Map<string, Record<string, unknown>>();
 
   for (const entry of entries) {
+    ctx.signal?.throwIfAborted();
     if (entry.deleted === 1) {
       payloadRecords.push({
         kind: entry.kind,
@@ -102,7 +132,18 @@ export async function pushPending(
 
     // 大檔／二進位先確保 blob 已經在雲端，信封只帶 blobRef 與（用 DEK 包好的）fileKey
     const plaintext = await plaintextOf(ctx.db, entry.kind, entry.id);
-    const blob = plaintext && needsBlob(entry.kind, plaintext) ? await ensureBlobUploaded(ctx, entry.kind, entry.id) : null;
+    let blob: Awaited<ReturnType<typeof ensureBlobUploaded>> = null;
+    if (plaintext && needsBlob(entry.kind, plaintext)) {
+      opts.onUploadBlob?.();
+      try {
+        blob = await ensureBlobUploaded(ctx, entry.kind, entry.id);
+      } catch (err) {
+        if (!(err instanceof SyncApiError) || !opts.onBlocked) throw err;
+        if (err.code !== 'blob_too_large' && err.code !== 'quota_exceeded') throw err;
+        opts.onBlocked(err.code, err);
+        continue;
+      }
+    }
 
     const data = sanitizeForSync(entry.kind, row);
     if (blob) {
@@ -121,6 +162,13 @@ export async function pushPending(
       data,
     };
     const ciphertext = await encryptEnvelope(ctx.dek, entry.kind, entry.id, envelope);
+    if (ciphertext.length > MAX_SYNC_ROW_BYTES) {
+      const err = new SyncApiError(413, 'row_too_large', '单笔记录的密文超过同步上限（256 KiB）。');
+      if (!opts.onBlocked) throw err;
+      opts.onBlocked('row_too_large', err);
+      continue;
+    }
+    sentData.set(syncKey(entry.kind, entry.id), data);
     payloadRecords.push({
       kind: entry.kind,
       id: entry.id,
@@ -134,141 +182,193 @@ export async function pushPending(
     sent.push(entry);
   }
 
-  const result = await ctx.client.push({ records: payloadRecords as never });
-
-  const revByKey = new Map(result.accepted.map((a) => [`${a.kind}|${a.id}`, a.rev]));
-  for (const entry of sent) {
-    const rev = revByKey.get(`${entry.kind}|${entry.id}`);
-    if (rev !== undefined && entry.deleted === 0) {
-      await setRev(ctx.db, entry.kind, entry.id, rev);
-    }
+  if (!sent.length) return { pushed: 0, conflicts: 0 };
+  ctx.signal?.throwIfAborted();
+  opts.onUploadRows?.();
+  let result: PushReceipts;
+  let partialFailure: SyncApiError | undefined;
+  try {
+    result = await ctx.client.push({ records: payloadRecords });
+  } catch (err) {
+    if (!(err instanceof SyncApiError) || !err.partialPush) throw err;
+    result = err.partialPush;
+    partialFailure = err;
   }
 
+  const revs = new Map(result.accepted.map((ack) => [syncKey(ack.kind, ack.id), ack.rev]));
+  const confirmed = sent.filter((entry, i) => {
+    // 旧 worker 的完整成功回执不逐个确认删除；部分失败绝不能沿用这个推定。
+    const rev = revs.get(syncKey(entry.kind, entry.id));
+    return payloadRecords[i].deleted ? rev === 0 || !partialFailure : Number.isSafeInteger(rev) && rev! > 0;
+  });
+  const payloadByKey = new Map(payloadRecords.map((record) => [syncKey(record.kind, record.id), record]));
+  const copies: ConflictRecord[] = [];
   for (const conflict of result.conflicts) {
-    // 无法解密的旧版本不阻断其他记录，能解密的完整密文保存在本机。
     if (!conflict.serverCiphertext) continue;
+    const key = syncKey(conflict.kind, conflict.id);
+    const record = payloadByKey.get(key);
+    if (!record || !revs.has(key)) continue;
     try {
       const decoded = await decryptEnvelope(ctx.dek, conflict.kind, conflict.id, conflict.serverCiphertext);
-      await ctx.db.syncConflicts.add({
-        kind: conflict.kind,
-        id: conflict.id,
-        rev: conflict.serverRev,
-        updatedAt: decoded.updatedAt,
-        ciphertext: conflict.serverCiphertext,
-        detectedAt: Date.now(),
+      const identicalBlob = (record.blobRef ?? null) === (conflict.serverBlobRef ?? null)
+        && (conflict.serverBlobRef !== undefined || conflict.kind !== 'assetMeta' && conflict.kind !== 'cardFile');
+      // 响应丢失后重推相同资料时，版本号不同不等于内容冲突。
+      if (identicalBlob && JSON.stringify(decoded.data) === JSON.stringify(sentData.get(key))) continue;
+      copies.push({
+        kind: conflict.kind, id: conflict.id, rev: conflict.serverRev,
+        updatedAt: decoded.updatedAt, ciphertext: conflict.serverCiphertext, detectedAt: Date.now(),
+        blobRef: conflict.serverBlobRef ?? undefined,
       });
     } catch {
-      // 解不開的衝突版本直接跳過：不讓一個壞信封卡住整批同步
+      // 单个无法解密的信封不能挡住其他项目。
     }
   }
 
-  await clearOutbox(sent, ctx.db);
-  await ctx.db.syncState.put({ key: 'lastPushAt', value: String(Date.now()) });
-  return { pushed: sent.length, conflicts: result.conflicts.length };
+  let conflicts = 0;
+  const { db } = ctx;
+  await db.transaction('rw', [db.syncRev, db.syncOutbox, db.syncConflicts, db.syncState], async () => {
+    const queued = await db.syncOutbox.bulkGet(confirmed.map(({ kind, id }) => [kind, id]));
+    for (const [index, entry] of confirmed.entries()) {
+      const key = syncKey(entry.kind, entry.id);
+      const record = payloadByKey.get(key)!;
+      if (record.deleted) await db.syncRev.delete([entry.kind, entry.id]);
+      else await db.syncRev.put({
+        kind: entry.kind, id: entry.id, rev: revs.get(key)!,
+        // 另一分页已确认并清掉该队列时，本机内容可能不是本次上传的版本；这次回拉不能跳过。
+        nonce: queued[index] ? envelopeNonce(record.ciphertext!) : undefined,
+      });
+    }
+    for (const copy of copies) if (await saveConflict(db, copy)) conflicts += 1;
+    await clearOutbox(confirmed, db);
+    if (confirmed.length) await db.syncState.put({ key: 'lastPushAt', value: String(Date.now()) });
+  });
+  opts.onAccepted?.(confirmed.length);
+  if (partialFailure) throw partialFailure;
+  if (confirmed.length !== sent.length) throw new SyncApiError(502, 'missing_receipt', '云端没有确认全部上传记录，未确认的改动已保留。');
+  return { pushed: confirmed.length, conflicts };
 }
 
-/**
- * 把伺服器上的一筆變更套用到本地。
- * 套用期間打開 applyingRemote，否則「套用遠端 → 產生本地變更 → 又被推回雲端」會無限迴圈。
- */
+/** 套用远端记录时保护等待上传的本机版本，并跳过已确认的同一份信封。 */
 export async function applyRemoteRecord(
   ctx: EngineContext,
   record: PulledRecord,
-): Promise<'applied' | 'deleted' | 'skipped'> {
+): Promise<'applied' | 'deleted' | 'conflict' | 'skipped'> {
+  const { db } = ctx;
+  if (!Object.hasOwn(SYNC_TABLES, record.kind)) return 'skipped';
   const kind = record.kind as SyncKind;
-  const table = ctx.db.table(SYNC_TABLES[kind]);
-  if (!table) return 'skipped';
+  const table = db.table(SYNC_TABLES[kind]);
+  const key: [SyncKind, string] = [kind, record.id];
+  const isChatImage = kind === 'assetMeta' && record.id.startsWith(CHAT_IMAGE_ASSET_PREFIX);
 
   if (record.deleted) {
-    setApplyingRemote(true);
-    try {
+    return applyWithoutOutbox(db, [table.name, 'syncOutbox', 'syncRev', 'blobState'], async () => {
+      if (await db.syncOutbox.get(key)) return 'skipped';
       if (kind === 'cardFile' || kind === 'cardUiState') {
         const at = record.id.indexOf(':');
         await table.delete([record.id.slice(0, at), record.id.slice(at + 1)]);
       } else {
         await table.delete(record.id);
       }
-      if (kind === 'assetMeta' && record.id.startsWith(CHAT_IMAGE_ASSET_PREFIX)) {
-        await ctx.db.blobState.delete('chat-image:' + record.id);
-      }
-      // 墓碑也要清掉版本紀錄，否則之後重建同一筆會被當成舊版本
-      await ctx.db.syncRev.delete([kind, record.id]);
-    } finally {
-      setApplyingRemote(false);
-    }
-    return 'deleted';
+      if (isChatImage) await db.blobState.delete('chat-image:' + record.id);
+      await db.syncRev.delete(key);
+      return 'deleted';
+    });
   }
-
   if (!record.ciphertext) return 'skipped';
+
+  const ciphertext = record.ciphertext;
+  const nonce = envelopeNonce(ciphertext);
+  if (sameEnvelope(await db.syncRev.get(key), record.rev, nonce)) return 'skipped';
 
   let envelope: Envelope<Record<string, unknown>>;
   try {
-    envelope = await decryptEnvelope<Record<string, unknown>>(ctx.dek, record.kind, record.id, record.ciphertext);
+    envelope = await decryptEnvelope<Record<string, unknown>>(ctx.dek, record.kind, record.id, ciphertext);
   } catch {
-    // 解不開（別的帳號的庫、或金鑰不符）：這一筆跳過，讓 UI 去顯示「資料屬於其他帳號」
     return 'skipped';
   }
-
-  const remote = { ...envelope.data } as Record<string, unknown>;
-  // __fileKey 只是信封的傳輸欄位，不該落地到正常資料表
+  const rev = record.rev ?? envelope.rev;
+  const remote = { ...envelope.data };
   delete remote.__fileKey;
-  // 遠端信封不含祕密與已走 blob 的本體：以本地現有的列為底合併，否則會把本地資料抹掉
-  const local = (await readRowForSync(ctx.db, kind, record.id)) as Record<string, unknown> | null;
-  const row = mergeRemoteRow(kind, remote, local);
-  setApplyingRemote(true);
-  try {
-    await table.put(row);
-    await ctx.db.syncRev.put({ kind, id: record.id, rev: record.rev ?? envelope.rev });
-  } finally {
-    setApplyingRemote(false);
-  }
 
-  if (record.blobRef) {
-    if (kind === 'assetMeta' && record.id.startsWith(CHAT_IMAGE_ASSET_PREFIX)) {
-      // 同一张图可以出现在多条消息里。共用云端密文，但每条素材引用必须各自下载/落库。
-      if (!(row.bytes instanceof ArrayBuffer && row.bytes.byteLength)) {
-        await ctx.db.blobState.put({
-          blobId: 'chat-image:' + record.id, remoteBlobId: record.blobRef,
-          kind: 'assetMeta', state: 'remote', refId: record.id, size: record.size ?? 0,
+  return applyWithoutOutbox(db, [table.name, 'syncRev', 'syncOutbox', 'syncConflicts', 'blobState'], async () => {
+    if (sameEnvelope(await db.syncRev.get(key), rev, nonce)) return 'skipped';
+    if (await db.syncOutbox.get(key)) {
+      // 等待上传期间拉到了真正不同的远端版本：保留两边，不覆盖本机，也不让云端副本消失。
+      const added = await saveConflict(db, {
+        kind, id: record.id, rev, updatedAt: envelope.updatedAt, ciphertext,
+        detectedAt: Date.now(), blobRef: record.blobRef,
+      });
+      return added ? 'conflict' : 'skipped';
+    }
+
+    const local = await readRowForSync(db, kind, record.id);
+    const row = mergeRemoteRow(kind, remote, local);
+    await table.put(row);
+    if (record.blobRef) {
+      if (isChatImage) {
+        // 每条消息自己的附件引用仍要分别落库。
+        if (!(row.bytes instanceof ArrayBuffer && row.bytes.byteLength)) {
+          await db.blobState.put({
+            blobId: 'chat-image:' + record.id, remoteBlobId: record.blobRef,
+            kind: 'assetMeta', state: 'remote', refId: record.id, size: record.size ?? 0,
+          });
+        }
+      } else {
+        const existing = await db.blobState.get(record.blobRef);
+        await db.blobState.put({
+          blobId: record.blobRef, kind: kind === 'assetMeta' || kind === 'cardFile' ? kind : undefined,
+          state: existing?.state === 'uploaded' ? 'uploaded' : 'remote',
+          refId: record.id, size: record.size ?? 0,
+          fileKey: (envelope.data as { __fileKey?: string }).__fileKey ?? existing?.fileKey,
         });
       }
-      return 'applied';
     }
-    const existing = await ctx.db.blobState.get(record.blobRef);
-    const fileKey = (envelope.data as { __fileKey?: string }).__fileKey;
-    await ctx.db.blobState.put({
-      blobId: record.blobRef,
-      kind: kind === 'assetMeta' || kind === 'cardFile' ? kind : undefined,
-      // 本機已經上傳過的 blob 不能因為拉到自己推上去的信封就被降級成 remote：
-      // 那會讓每一輪同步都以為「還沒上傳」，再重傳一次（KV 寫入翻倍、還會讓額度更快用完）。
-      state: existing?.state === 'uploaded' ? 'uploaded' : 'remote',
-      refId: record.id,
-      size: record.size ?? 0,
-      // 本地已有的 fileKey 優先保留：拉到的信封若沒帶（舊資料）也不能把能用的鑰匙弄丟
-      fileKey: fileKey ?? existing?.fileKey,
-    });
-  }
-  return 'applied';
+    await db.syncRev.put({ kind, id: record.id, rev, nonce });
+    return 'applied';
+  });
 }
 
 export async function pullChanges(
   ctx: EngineContext,
-  opts: { maxPages?: number } = {},
+  opts: {
+    maxPages?: number;
+    repairBlobs?: boolean;
+    onApplied?: (count: number) => void;
+    onAssets?: () => void;
+    onFetched?: () => void;
+    onRepaired?: () => void;
+    onAssetError?: (err: unknown) => void;
+  } = {},
 ): Promise<{
   applied: number;
+  conflicts: number;
   cursor: number;
+  hasMore: boolean;
   blobs: { fetched: number; pending: number; broken: number; repaired: number };
 }> {
   const maxPages = opts.maxPages ?? 20;
   let cursor = (await getSyncState(ctx)).cursor;
   let applied = 0;
+  let conflicts = 0;
+  let hasMore = false;
 
   for (let page = 0; page < maxPages; page++) {
-    const result = await ctx.client.pull(cursor);
-    for (const record of result.records) {
-      const outcome = await applyRemoteRecord(ctx, record);
-      if (outcome === 'applied') applied += 1;
+    ctx.signal?.throwIfAborted();
+    const result = await ctx.client.pull(cursor, PULL_PAGE_SIZE);
+    // 兼容旧 worker：一页内同 ID 的多条日志只需最后一条。
+    const latest = new Map(result.records.map((record) => [syncKey(record.kind, record.id), record]));
+    const before = applied;
+    try {
+      for (const record of latest.values()) {
+        ctx.signal?.throwIfAborted();
+        const outcome = await applyRemoteRecord(ctx, record);
+        if (outcome === 'applied' || outcome === 'deleted') applied += 1;
+        if (outcome === 'conflict') conflicts += 1;
+      }
+    } finally {
+      opts.onApplied?.(applied - before);
     }
+    hasMore = result.hasMore;
     cursor = result.cursor;
     await ctx.db.syncState.put({ key: 'cursor', value: String(cursor) });
     await ctx.db.syncState.put({ key: 'quotaUsed', value: String(result.quota.used) });
@@ -276,9 +376,12 @@ export async function pullChanges(
     if (!result.hasMore) break;
   }
 
-  await ctx.db.syncState.put({ key: 'lastSyncAt', value: String(Date.now()) });
-  const blobs = await fetchRemoteBlobs(ctx);
-  return { applied, cursor, blobs };
+  opts.onAssets?.();
+  const blobs = await fetchRemoteBlobs(ctx, {
+    repair: opts.repairBlobs, onFetched: opts.onFetched,
+    onRepaired: opts.onRepaired, onError: opts.onAssetError,
+  });
+  return { applied, conflicts, cursor, hasMore, blobs };
 }
 
 /**
@@ -288,113 +391,188 @@ export async function pullChanges(
  * 不抓回來的話新裝置上「卡片打開是空的、圖片全不見」——看起來就像資料沒同步過來。
  * KV 是最終一致的，抓不到就維持 state='remote'，下次同步再試（不標失敗、不清本地參照）。
  */
-export async function fetchRemoteBlobs(ctx: EngineContext): Promise<{
+export async function fetchRemoteBlobs(
+  ctx: EngineContext,
+  opts: { repair?: boolean; onFetched?: () => void; onRepaired?: () => void; onError?: (err: unknown) => void } = {},
+): Promise<{
   fetched: number;
   pending: number;
   broken: number;
   repaired: number;
 }> {
   // 先把「舊格式/壞掉但本地有明文」的 blob 換成 v2 並覆寫雲端（修復舊版同步留下的雷）
-  const migrated = await migrateBlobKeys(ctx);
+  ctx.signal?.throwIfAborted();
+  const migrated = opts.repair === false ? { repaired: 0, pending: 0 } : await migrateBlobKeys(ctx, opts);
 
-  let fetched = 0;
-  let pending = migrated.pending;
-  let broken = 0;
-  const waiting = await ctx.db.blobState.where('state').equals('remote').limit(MAX_BLOB_BATCH).toArray();
-  for (const state of waiting) {
-    if (!state.kind) {
-      // 早期版本寫入的 blobState 沒有 kind，無法反查是哪一筆記錄；跳過，等它被重新排進 outbox
-      pending += 1;
-      continue;
-    }
-    const outcome = await ensureBlobLocal(ctx, state.kind, state.refId, state);
-    if (outcome === 'fetched' || outcome === 'have') fetched += 1;
-    else if (outcome === 'broken') broken += 1;
-    else pending += 1;
+  const pendingRows = () => ctx.db.blobState.where('state').equals('remote').and((row) => row.kind !== undefined);
+  const waiting = await pendingRows().limit(MAX_BLOB_BATCH).toArray();
+  const byCloudId = new Map<string, typeof waiting>();
+  for (const item of waiting) {
+    const cloudId = item.remoteBlobId ?? item.blobId;
+    const group = byCloudId.get(cloudId);
+    if (group) group.push(item);
+    else byCloudId.set(cloudId, [item]);
   }
-  return { fetched, pending, broken, repaired: migrated.repaired };
+  const groups = [...byCloudId.values()];
+  let nextGroup = 0;
+  let fetched = 0;
+  // 控制同一时刻的网路请求与内存；同内容的聊天附件共用下载，各自落库。
+  const downloads = await Promise.allSettled(Array.from({ length: Math.min(3, groups.length) }, async () => {
+    for (let group = groups[nextGroup++]; group; group = groups[nextGroup++]) {
+      let body: Promise<Uint8Array | null> | undefined;
+      for (const item of group) {
+        ctx.signal?.throwIfAborted();
+        const outcome = await ensureBlobLocal(ctx, item.kind!, item.refId, item, (id) => {
+          body ??= ctx.client.getBlob(id);
+          return body;
+        }, opts.onError);
+        if (outcome === 'fetched') {
+          fetched += 1;
+          opts.onFetched?.();
+        }
+      }
+    }
+  }));
+  for (const download of downloads) if (download.status === 'rejected') throw download.reason;
+  const [pending, broken] = await Promise.all([
+    pendingRows().count(),
+    ctx.db.blobState.where('state').equals('broken').count(),
+  ]);
+  return { fetched, pending: pending + migrated.pending, broken, repaired: migrated.repaired };
 }
 
-/** 首次註冊：把本地既有的全部資料排進 outbox 並推上去 */
+/** 初次注册或选择优先推本机时，将已有资料排队；只读取主键，不加载全部明文素材。 */
+export async function queueInitialPush(ctx: EngineContext): Promise<number> {
+  let queued = 0;
+  for (const [kind, table] of Object.entries(SYNC_TABLES) as [SyncKind, string][]) {
+    ctx.signal?.throwIfAborted();
+    const source = ctx.db.table(table);
+    const outbox = ctx.db.syncOutbox;
+    queued += await ctx.db.transaction('rw', [source, outbox], async () => {
+      const keys = (await source.toCollection().primaryKeys()).map(
+        (key): [SyncKind, string] => [kind, Array.isArray(key) ? key.join(':') : String(key)],
+      );
+      if (keys.length === 0) return 0;
+      const exists = await outbox.bulkGet(keys);
+      const queuedAt = Date.now();
+      await outbox.bulkPut(keys.flatMap(([, id], i) => exists[i] ? [] : [{ kind, id, deleted: 0, queuedAt }]));
+      return keys.length;
+    });
+  }
+  return queued;
+}
+
 export async function initialPush(
   ctx: EngineContext,
   onProgress?: (done: number, total: number) => void,
 ): Promise<{ pushed: number }> {
-  const kinds = Object.keys(SYNC_TABLES) as SyncKind[];
-  let queued = 0;
-  for (const kind of kinds) {
-    const rows = (await ctx.db.table(SYNC_TABLES[kind]).toArray()) as Record<string, unknown>[];
-    if (rows.length === 0) continue;
-    await ctx.db.syncOutbox.bulkPut(
-      rows.map((row) => ({ kind, id: keyOf(kind, row), deleted: 0 as const, queuedAt: Date.now() })),
-    );
-    queued += rows.length;
-  }
-
+  const queued = await queueInitialPush(ctx);
   let pushed = 0;
-  for (;;) {
-    const step = await pushPending(ctx);
-    pushed += step.pushed;
-    onProgress?.(pushed, queued);
-    if (step.pushed === 0) break;
-  }
+  await pushOutbox(ctx, { onAccepted: (count) => { pushed += count; onProgress?.(pushed, queued); } });
   return { pushed };
 }
 
-export async function syncNow(ctx: EngineContext): Promise<{
-  pushed: number;
-  conflicts: number;
-  applied: number;
-  cursor: number;
-  /** 有幾顆雲端素材解不開（舊版遺留）；>0 時 UI 要提示，但不影響其他資料同步 */
-  blobsBroken: number;
-  /** 這一輪修復（改成 v2 金鑰 + 覆寫雲端）了幾顆 */
-  blobsRepaired: number;
-}> {
-  let pushed = 0;
-  let conflicts = 0;
-  for (;;) {
-    const step = await pushPending(ctx);
-    pushed += step.pushed;
-    conflicts += step.conflicts;
-    if (step.pushed === 0) break;
+type PushHooks = Pick<NonNullable<Parameters<typeof pushPending>[1]>, 'onBlocked' | 'onUploadBlob' | 'onUploadRows' | 'onAccepted'>;
+
+async function pushOutbox(ctx: EngineContext, hooks: PushHooks, maxBatches = MAX_PUSH_BATCHES): Promise<void> {
+  // 不因超限（留在 outbox）卡在首批。轮次达到上限时存下扫描位置，下轮从这里继续。
+  const saved = await ctx.db.syncState.get(OUTBOX_RESUME_KEY);
+  let after: [string, string] | undefined;
+  if (saved) {
+    try {
+      const value: unknown = JSON.parse(saved.value);
+      if (Array.isArray(value) && value.length === 2 && typeof value[0] === 'string' && typeof value[1] === 'string') {
+        after = [value[0], value[1]];
+      }
+    } catch { /* 无法读取的扫描位置从头重试，不影响业务资料。 */ }
   }
-  const pulled = await pullChanges(ctx);
+  for (let i = 0; i < maxBatches; i += 1) {
+    ctx.signal?.throwIfAborted();
+    const entries = await takeOutbox(PUSH_BATCH, ctx.db, after);
+    if (entries.length) await pushPending(ctx, { ...hooks, entries });
+    if (entries.length < PUSH_BATCH) {
+      if (saved) await ctx.db.syncState.delete(OUTBOX_RESUME_KEY);
+      return;
+    }
+    const last = entries[entries.length - 1];
+    after = [last.kind, last.id];
+  }
+  if (after) await ctx.db.syncState.put({ key: OUTBOX_RESUME_KEY, value: JSON.stringify(after) });
+}
+
+export interface SyncProgress {
+  phase: 'upload' | 'uploadBlob' | 'pull' | 'assets';
+  pushed: number;
+  applied: number;
+  fetched: number;
+  repaired: number;
+}
+
+export async function syncNow(
+  ctx: EngineContext,
+  opts: { pullOnly?: boolean; maxPushBatches?: number; onProgress?: (progress: SyncProgress) => void } = {},
+): Promise<{
+  pushed: number;
+  applied: number;
+  conflicts: number;
+  cursor: number;
+  hasMore: boolean;
+  blobsFetched: number;
+  blobsPending: number;
+  blobsBroken: number;
+  blobsRepaired: number;
+  blocked: Record<PushBlock, number>;
+  issue?: unknown;
+}> {
+  const progress: SyncProgress = { phase: 'upload', pushed: 0, applied: 0, fetched: 0, repaired: 0 };
+  const emit = (phase = progress.phase) => {
+    progress.phase = phase;
+    opts.onProgress?.({ ...progress });
+  };
+  const blocked = { blob_too_large: 0, row_too_large: 0, quota_exceeded: 0 };
+  let issue: unknown;
+
+  if (!opts.pullOnly) {
+    emit('upload');
+    try {
+      await pushOutbox(ctx, {
+        onBlocked: (reason, err) => {
+          blocked[reason] += 1;
+          if (reason === 'quota_exceeded') issue ??= err;
+        },
+        onUploadBlob: () => emit('uploadBlob'),
+        onUploadRows: () => emit('upload'),
+        onAccepted: (count) => { progress.pushed += count; emit('upload'); },
+      }, opts.maxPushBatches);
+    } catch (err) {
+      // 额度拒绝可以明确保留未确认的记录，仍允许拉取云端；连接错误则中止本轮。
+      if (!(err instanceof SyncApiError) || err.code !== 'quota_exceeded') throw err;
+      issue ??= err;
+    }
+  }
+
+  emit('pull');
+  const pulled = await pullChanges(ctx, {
+    repairBlobs: !opts.pullOnly,
+    onApplied: (count) => { progress.applied += count; emit('pull'); },
+    onAssets: () => emit('assets'),
+    onFetched: () => { progress.fetched += 1; emit('assets'); },
+    onRepaired: () => { progress.repaired += 1; emit('assets'); },
+    onAssetError: (err) => { issue ??= err; },
+  });
   return {
-    pushed,
-    conflicts,
+    pushed: progress.pushed,
     applied: pulled.applied,
+    conflicts: pulled.conflicts,
     cursor: pulled.cursor,
+    hasMore: pulled.hasMore,
+    blobsFetched: pulled.blobs.fetched,
+    blobsPending: pulled.blobs.pending,
     blobsBroken: pulled.blobs.broken,
     blobsRepaired: pulled.blobs.repaired,
+    blocked,
+    issue,
   };
-}
-
-/* ------------------------------------------------------------------ *
- * 登入時的「兩邊都有資料」取捨（spec §6）
- * ------------------------------------------------------------------ */
-
-export interface ContentSnapshot {
-  table: string;
-  rows: Record<string, unknown>[];
-}
-
-/** 給內容表拍一張快照（不含同步用的本地表）。「以本地為準」時要先拍，否則 pull 會蓋掉它 */
-export async function snapshotContentTables(db: DshDB): Promise<ContentSnapshot[]> {
-  const out: ContentSnapshot[] = [];
-  for (const [kind, table] of Object.entries(SYNC_TABLES) as [SyncKind, string][]) {
-    void kind;
-    const rows = (await db.table(table).toArray()) as Record<string, unknown>[];
-    if (rows.length > 0) out.push({ table, rows });
-  }
-  return out;
-}
-
-/** 把快照蓋回本地（會經過 outbox 收斂點 → 自動排進待推送） */
-export async function restoreContentTables(db: DshDB, snapshot: ContentSnapshot[]): Promise<void> {
-  for (const { table, rows } of snapshot) {
-    await db.table(table).bulkPut(rows as never);
-  }
 }
 
 /** 本地一共有幾筆內容（用來判斷「兩邊是不是都有資料」） */
@@ -404,9 +582,4 @@ export async function contentRowCount(db: DshDB): Promise<number> {
     total += await db.table(table).count();
   }
   return total;
-}
-
-/** 把增量游標歸零，讓下一次 pull 從頭拉一遍（「以本地為準」時用） */
-export async function resetCursor(db: DshDB): Promise<void> {
-  await db.syncState.put({ key: 'cursor', value: '0' });
 }

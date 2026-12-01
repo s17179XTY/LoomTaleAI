@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { createSyncClient, type DeviceInfo, type SyncClient } from '../core/sync/client';
+import { createSyncClient, SyncApiError, type DeviceInfo, type SyncClient } from '../core/sync/client';
 import {
   loadKdf, loadTokens, loadUsername, removeKdf, saveKdf, saveTokens, saveUsername, syncApiBaseUrl,
 } from '../core/sync/session';
@@ -10,8 +10,7 @@ import {
 import { generateDek, unwrapDek, wrapDek } from '../core/sync/envelope';
 import { canonicalInviteCode } from '../core/sync/invite';
 import {
-  contentRowCount, initialPush, resetCursor, restoreContentTables, snapshotContentTables, syncNow,
-  type EngineContext,
+  contentRowCount, queueInitialPush, syncNow, type EngineContext, type SyncProgress,
 } from '../core/sync/engine';
 import { pendingCount } from '../core/sync/outbox';
 import { LOCAL_ONLY_TABLES } from '../core/sync/kinds';
@@ -22,7 +21,7 @@ import { bumpData } from './useData';
 import { useSession } from './useSession';
 import { useComposer } from './useComposer';
 
-export type SyncStatus = 'signed-out' | 'locked' | 'needs-choice' | 'idle' | 'syncing' | 'error';
+export type SyncStatus = 'signed-out' | 'locked' | 'needs-choice' | 'idle' | 'syncing' | 'partial' | 'error';
 
 export interface SyncUiState {
   username: string | null;
@@ -49,18 +48,27 @@ export interface SyncSeams {
   fetchImpl?: typeof fetch;
   baseUrl?: string;
   kdf?: KdfParams;
+  syncDeadlineMs?: number;
+}
+
+interface SyncRunOptions {
+  askIfBothSides?: boolean;
+  pullOnly?: boolean;
+  queueAll?: boolean;
+  throwOnFailure?: boolean;
 }
 
 export interface SyncActions {
   /** App 啟動時呼叫：有 token 但沒有 DEK（重新載入頁面）→ locked，要求輸入密碼解鎖 */
-  refresh(): void;
+  refresh(): void | Promise<void>;
   register(input: { username: string; inviteCode: string; password: string } & SyncSeams): Promise<{ recoveryCode: string }>;
   login(input: { username: string; password: string } & SyncSeams): Promise<void>;
   unlock(password: string, seams?: SyncSeams): Promise<void>;
   logout(): Promise<void>;
-  runSync(seams?: SyncSeams, opts?: { askIfBothSides?: boolean }): Promise<void>;
+  runSync(seams?: SyncSeams, opts?: SyncRunOptions): Promise<void>;
+  cancelSync(): void;
   /** 內部：runSync 的互斥/冷卻包裝真正呼叫的單輪同步 */
-  _runSyncOnce(seams?: SyncSeams, opts?: { askIfBothSides?: boolean }): Promise<void>;
+  _runSyncOnce(seams?: SyncSeams, opts?: SyncRunOptions, signal?: AbortSignal): Promise<void>;
   loadDevices(seams?: SyncSeams): Promise<void>;
   revokeDevice(id: string, seams?: SyncSeams): Promise<void>;
   dismissConflicts(): Promise<void>;
@@ -105,20 +113,21 @@ function deviceLabel(): string {
   return ua ? ua.slice(0, 60) : 'device';
 }
 
-function makeClient(seams: SyncSeams = {}): SyncClient {
+function makeClient(seams: SyncSeams = {}, signal?: AbortSignal): SyncClient {
   const baseUrl = seams.baseUrl ?? syncApiBaseUrl();
   if (!baseUrl) throw new Error('這個版本沒有設定同步後端（VITE_SYNC_API）');
   return createSyncClient({
     baseUrl,
     fetchImpl: seams.fetchImpl,
+    signal,
     getTokens: loadTokens,
     onTokens: saveTokens,
   });
 }
 
-function context(client: SyncClient, database: DshDB = db): EngineContext {
+function context(client: SyncClient, database: DshDB, signal?: AbortSignal): EngineContext {
   if (!currentDek) throw new Error('尚未解鎖，請輸入密碼');
-  return { db: database, client, dek: currentDek, deviceId: currentDeviceId() };
+  return { db: database, client, dek: currentDek, deviceId: currentDeviceId(), signal };
 }
 
 /**
@@ -153,17 +162,21 @@ function errorMessage(err: unknown): string {
   const status = (err as { status?: number } | null)?.status;
   const code = (err as { code?: string } | null)?.code;
   if (raw.includes('VITE_SYNC_API')) return '這個版本沒有設定同步後端';
+  if (code === 'sync_timeout' || code === 'sync_deadline' || code === 'sync_cancelled'
+    || code === 'missing_receipt' || code === 'bad_response') return raw;
+  if (code === 'blob_too_large') return '单个素材超过同步服务的单档大小上限，原件已保留。';
+  if (code === 'row_too_large') return '单笔记录超过 256 KiB 的加密大小上限，原件已保留。';
+  if (code === 'quota_exceeded') return '本账号的云端空间不足，未上传的资料仍保留在本机。';
 
   if (code === 'rate_limited' || (status === 429 && code !== 'backend_quota')) {
     return '嘗試太頻繁／請求次數達到雲端限流，請過 1 分鐘再試；本機資料不受影響。';
   }
-  if (code === 'backend_quota' || status === 503) {
-    return '雲端今天的額度用完了（免費方案：每天 10 萬次請求、1,000 次儲存寫入；UTC 0 點＝北京時間早上 8 點重置）。'
-      + '本機的卡片與對話完全沒丟，等額度恢復後按「立即同步」就會補上，現在可以先離線繼續玩。';
+  if (code === 'backend_quota') {
+    return '雲端服務暫時達到額度或資源上限，請稍後再試；本機資料已保留。';
   }
+  if (status === 503) return '同步服务暂时不可用，请稍后再试；本机资料已保留。';
   if (raw.includes('Failed to fetch') || raw.includes('NetworkError') || raw.includes('Load failed')) {
-    return '連不上伺服器：可能是網路斷了，也可能是雲端額度被 Cloudflare 攔住（兩者畫面一模一樣）。'
-      + '若手機能上網卻一直失敗，多半是額度用完了，等一段時間再試；本機資料不受影響。';
+    return '无法连接同步服务，请检查网络后重试；本机资料已保留。';
   }
   // WebCrypto 的 DOMException 對使用者完全看不懂，翻成「資料對不上」並給可行的下一步。
   // 注意：單一素材解不開已經在同步引擎裡被接住（跳過 + 提示），走到這裡代表是更根本的金鑰問題。
@@ -177,12 +190,40 @@ function errorMessage(err: unknown): string {
   return raw;
 }
 
-/** 同步互斥 + 手動點擊冷卻：避免連點「立即同步」把同一批資料並發推兩次（衝突副本、請求翻倍） */
-let syncInFlight = false;
+function progressMessage(progress: SyncProgress): string {
+  const { phase, pushed, applied, fetched } = progress;
+  if (phase === 'uploadBlob') return '正在加密并上传素材（已确认上传 ' + pushed + ' 笔记录）…';
+  if (phase === 'upload') return '正在上传本机改动（已确认 ' + pushed + ' 笔）…';
+  if (phase === 'pull') return '正在拉取云端记录（已应用 ' + applied + ' 笔）…';
+  return '正在补取云端素材（已取回 ' + fetched + ' 个）…';
+}
+
+function progressSummary(progress: SyncProgress): string {
+  const counters = [
+    '已上传 ' + progress.pushed + ' 笔',
+    '已拉取 ' + progress.applied + ' 笔',
+    '已取回 ' + progress.fetched + ' 个素材',
+  ];
+  if (progress.repaired) counters.push('已修复 ' + progress.repaired + ' 个旧素材');
+  return counters.join('，') + '。';
+}
+
+function madeProgress(progress: SyncProgress): boolean {
+  return Boolean(progress.pushed || progress.applied || progress.fetched || progress.repaired);
+}
+
+// 即使一批接一批有响应，单轮也有时限，并且可以主动停止；未获回执的写入不算成功。
+const DEFAULT_SYNC_DEADLINE_MS = 120_000;
+let syncInFlight: AbortController | null = null;
 let lastManualSyncAt = 0;
+
+function cancelActiveSync(): void {
+  syncInFlight?.abort(new SyncApiError(408, 'sync_cancelled', '已停止同步；未确认的本机改动已保留。'));
+}
 
 /** 清掉記憶體裡的登入金鑰/裝置 id（清空本機資料、模擬重新載入時用） */
 export function resetSyncMemory(): void {
+  cancelActiveSync();
   currentDek = null;
   deviceId = null;
 }
@@ -214,6 +255,7 @@ function resetUiForAccountSwitch(): void {
 /** 測試用：模擬「頁面重新載入」——模組記憶體裡的 DEK 與 deviceId 都會消失 */
 export function __resetSyncMemoryForTest(): void {
   resetSyncMemory();
+  lastManualSyncAt = 0;
 }
 
 export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
@@ -228,16 +270,16 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
     }
     // token 還在但 DEK 只在記憶體裡 → 需要解鎖。
     // unlocked 直接綁定「記憶體裡有沒有 DEK」：重新載入頁面後 DEK 沒了 → false。
-    set({ username, status: currentDek ? get().status : 'locked', message: null, unlocked: currentDek !== null });
+    set({ username, status: currentDek ? get().status : 'locked', message: currentDek ? get().message : null, unlocked: currentDek !== null });
 
     // 重新載入頁面後連的是**預設庫**（未登入那一份）。不切回帳號專屬的庫，
     // 使用者看到的就是「同步過去的資料不見了」——所以要主動切回來並通知畫面重讀。
     // （DEK 仍然只在記憶體裡：不需解鎖也能看本機資料，但要雲端同步仍得輸入密碼。）
     const target = dbNameFor(username);
     if (currentDbName() === target) return;
-    void (async () => {
-        await stopActiveGeneration();
-    await switchDatabase(target);
+    return (async () => {
+      await stopActiveGeneration();
+      await switchDatabase(target);
       resetSettingCache();
       resetUiForAccountSwitch();
       bumpData('reopen');
@@ -286,13 +328,12 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
       } catch {
         // 匿名庫清不掉不影響註冊（資料已在帳號庫）；之後「清空本機所有資料」會再處理
       }
-      await initialPush(context(client, account));
       set({ username: name, status: 'idle', message: null, unlocked: true });
       // 換庫了：設定快取是舊庫的值，畫面也還停在舊庫的資料
       resetSettingCache();
       resetUiForAccountSwitch();
       bumpData('register');
-      await get().runSync(seams);
+      await get().runSync(seams, { queueAll: true, throwOnFailure: true });
       return { recoveryCode };
     } catch (err) {
       /*
@@ -360,7 +401,7 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
           status: 'needs-choice',
           unlocked: true,
           pendingChoice: { localRows, cloudBytes: me.quota.used },
-          message: '这台装置和云端都有资料，请选择要保留哪一边',
+          message: '这台装置和云端都有资料，请选择先拉取或先上传。',
         });
         return;
       }
@@ -390,33 +431,10 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
     return currentDek;
   },
 
-  /**
-   * 使用者对「两边都有资料」的选择：
-   * - cloud：什么都不做，直接 pull（云端赢）
-   * - local：**先给本地拍快照 → 归零游标拉一遍（拿到 rev）→ 用快照盖回去 → 推上去**。
-   *   第 3 步不能省：pull 会先把云端内容写进本地表，不快照就等于「选了本地赢、结果还是云端赢」。
-   */
+  /** 选择先拉取时只读云端，保留本机未发送改动；选择先上传时保留冲突副本。 */
   async resolveConflictChoice(choice, seams = {}) {
-    const username = get().username;
-    if (!username || !currentDek) return;
-    set({ status: 'syncing', message: null });
-    try {
-      const client = makeClient(seams);
-      const ctx = context(client);
-      if (choice === 'local') {
-        const snapshot = await snapshotContentTables(db);
-        await resetCursor(db);
-        await syncNow(ctx);              // 先拉一遍，让本地 rev 与云端一致
-        await restoreContentTables(db, snapshot);
-        await get().runSync(seams);      // 再把本地这份推上去
-      } else {
-        await get().runSync(seams);
-      }
-      set({ pendingChoice: null, message: choice === 'local' ? '已用本机资料覆盖云端' : '已以云端资料为准' });
-    } catch (err) {
-      set({ status: 'error', message: errorMessage(err) });
-      throw err;
-    }
+    if (get().status !== 'needs-choice') return;
+    await get().runSync(seams, { pullOnly: choice === 'cloud', queueAll: choice === 'local' });
   },
 
   async unlock(password, seams = {}) {
@@ -429,6 +447,7 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
   },
 
   async logout() {
+    cancelActiveSync();
     try {
       const client = makeClient({});
       await client.logout();
@@ -448,6 +467,7 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
   },
 
   async deleteAccount(seams = {}) {
+    cancelActiveSync();
     try {
       const client = makeClient(seams);
       await client.deleteAccount();
@@ -490,73 +510,106 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
       }
       lastManualSyncAt = now;
     }
-    syncInFlight = true;
+    const control = new AbortController();
+    syncInFlight = control;
+    const timeout = setTimeout(() => control.abort(new SyncApiError(
+      408, 'sync_deadline', '本轮同步已达到时限，可再次同步继续。',
+    )), seams.syncDeadlineMs ?? DEFAULT_SYNC_DEADLINE_MS);
     try {
-      await get()._runSyncOnce(seams, opts);
+      await get()._runSyncOnce(seams, opts, control.signal);
     } finally {
-      syncInFlight = false;
+      clearTimeout(timeout);
+      if (syncInFlight === control) syncInFlight = null;
     }
   },
 
-  /** 真正跑一輪同步（由 runSync 的互斥/冷卻包住） */
-  async _runSyncOnce(
-    seams: SyncSeams = {},
-    opts: { askIfBothSides?: boolean } = {},
-  ) {
-    /*
-     * 手動按「立即同步」時先問一次（使用者要求：同步時詢問，不要常駐按鈕）。
-     * 只在**本地真的有東西要推**（outbox 非空）而且**雲端也有資料**時才問 ——
-     * 沒有東西要推的日常同步沒什麼好取捨的，不打擾。
-     */
-    if (opts.askIfBothSides) {
-      const pending = await pendingCount();
-      if (pending > 0) {
-        try {
-          const client = makeClient(seams);
+  cancelSync: cancelActiveSync,
+
+  async _runSyncOnce(seams = {}, opts = {}, signal) {
+    const target = db;
+    const username = get().username;
+    const isCurrent = () => target === db && username === get().username;
+    let progress: SyncProgress = { phase: 'upload', pushed: 0, applied: 0, fetched: 0, repaired: 0 };
+    set({ status: 'syncing', message: '正在准备同步…' });
+    try {
+      const client = makeClient(seams, signal);
+      const ctx = context(client, target, signal);
+      // 仅在两个资料来源第一次碰面时询问。检查失败不猜测云端是空的。
+      if (opts.askIfBothSides && !(await target.syncState.get('cursor'))) {
+        const pending = await pendingCount(target);
+        if (pending > 0) {
           const me = await client.me();
           if (me.quota.used > 0) {
-            set({
+            if (isCurrent()) set({
               status: 'needs-choice',
               pendingChoice: { localRows: pending, cloudBytes: me.quota.used },
-              message: '本地有还没推上去的改动，云端也有资料 —— 请选择要保留哪一边',
+              message: '本机有还没上传的改动，云端也有资料。请选择先拉取或先上传。',
             });
             return;
           }
-        } catch {
-          // 连不上就先按正常流程走，让下面那段给出错误讯息
         }
       }
-    }
 
-    set({ status: 'syncing', message: null });
-    try {
-      const client = makeClient(seams);
-      const result = await syncNow(context(client));
-      const conflicts = await db.syncConflicts.count();
-      const quotaUsed = await db.syncState.get('quotaUsed');
-      const quotaLimit = await db.syncState.get('quotaLimit');
-      const lastSyncAt = await db.syncState.get('lastSyncAt');
-      let message: string | null = null;
-      if (result.blobsBroken > 0) {
-        message = `有 ${result.blobsBroken} 個雲端素材無法解密（舊版本同步留下的壞資料），已跳過，其他資料照常同步。`
-          + '如果封面/頭像顯示不出來，在卡片編輯裡重新上傳一次即可修復。';
-      } else if (result.conflicts > 0) {
-        message = `${result.conflicts} 筆衝突已保留本地副本`;
-      } else if (result.blobsRepaired > 0) {
-        message = `已修復 ${result.blobsRepaired} 個雲端素材（舊版本同步遺留）`;
-      }
-      set({
-        status: 'idle',
-        pending: await pendingCount(),
-        conflicts,
-        quota: quotaLimit ? { used: Number(quotaUsed?.value ?? 0), limit: Number(quotaLimit.value) } : get().quota,
-        lastSyncAt: lastSyncAt ? Number(lastSyncAt.value) : Date.now(),
-        message,
+      if (opts.queueAll) await queueInitialPush(ctx);
+      const result = await syncNow(ctx, {
+        pullOnly: opts.pullOnly,
+        onProgress(next) {
+          progress = next;
+          if (isCurrent()) set({ message: progressMessage(next) });
+        },
       });
-      // 有拉到別台裝置的東西（或補回了 blob）就通知畫面重讀，否則看起來像「同步完資料沒了」
-      if (result.applied > 0) bumpData('sync');
+      const [conflicts, quotaUsed, quotaLimit, pending] = await Promise.all([
+        target.syncConflicts.count(), target.syncState.get('quotaUsed'), target.syncState.get('quotaLimit'),
+        pendingCount(target),
+      ]);
+      if (!isCurrent()) return;
+      signal?.throwIfAborted();
+      const notes: string[] = [];
+      const { blob_too_large: bigBlobs, row_too_large: bigRows } = result.blocked;
+      if (bigBlobs) notes.push(bigBlobs + ' 个素材超过单档同步上限，原件已保留。');
+      if (bigRows) notes.push(bigRows + ' 笔记录超过 256 KiB 的加密大小上限，原文已保留。');
+      if (pending) notes.push(pending + ' 笔本机改动未上传，已留在本机。');
+      if (result.blobsBroken) notes.push(result.blobsBroken + ' 个云端素材无法解密，引用已保留。');
+      if (result.blobsPending) notes.push(result.blobsPending + ' 个云端素材尚未取回，下次同步会继续。');
+      if (result.hasMore) notes.push('还有云端记录未拉取，下次同步会从这里继续。');
+      if (result.conflicts) notes.push('已保留 ' + result.conflicts + ' 笔新的冲突副本，可到下方查看。');
+      if (result.issue) notes.push(errorMessage(result.issue));
+      const incomplete = pending || result.blobsBroken || result.blobsPending || result.hasMore || result.issue || bigBlobs || bigRows;
+      const didWork = madeProgress(progress);
+      const status: SyncStatus = incomplete
+        ? (!didWork && (result.issue || bigBlobs || bigRows) ? 'error' : 'partial')
+        : 'idle';
+      const message = status === 'idle' && !didWork
+        ? '没有需要同步的新改动。'
+        : (status === 'partial' ? '部分同步完成：' : status === 'error' ? '同步未完成：' : '同步完成：')
+          + progressSummary(progress) + (notes.length ? ' ' + notes.join(' ') : '');
+      let lastSyncAt = get().lastSyncAt;
+      if (status === 'idle') {
+        lastSyncAt = Date.now();
+        await target.syncState.put({ key: 'lastSyncAt', value: String(lastSyncAt) });
+      }
+      if (!isCurrent()) return;
+      const quota = result.issue instanceof SyncApiError ? result.issue.quota : undefined;
+      set({
+        status, pending, conflicts, pendingChoice: null, message, lastSyncAt,
+        quota: quota ?? (quotaLimit ? { used: Number(quotaUsed?.value ?? 0), limit: Number(quotaLimit.value) } : get().quota),
+      });
+      if (progress.applied || progress.fetched) bumpData('sync');
     } catch (err) {
-      set({ status: 'error', message: errorMessage(err) });
+      const [pending, conflicts] = await Promise.all([
+        pendingCount(target).catch(() => get().pending),
+        target.syncConflicts.count().catch(() => get().conflicts),
+      ]);
+      const didWork = madeProgress(progress);
+      if (isCurrent()) {
+        const notes = pending ? ' ' + pending + ' 笔本机改动未上传，已留在本机。' : '';
+        const message = (didWork ? '部分同步完成：' + progressSummary(progress) + ' ' : '同步未完成：')
+          + errorMessage(err) + notes;
+        const quota = err instanceof SyncApiError ? err.quota : undefined;
+        set({ status: didWork ? 'partial' : 'error', pending, conflicts, message, quota: quota ?? get().quota });
+        if (progress.applied || progress.fetched) bumpData('sync');
+      }
+      if (opts.throwOnFailure && !didWork && !(err instanceof SyncApiError && err.code === 'sync_cancelled')) throw err;
     }
   },
 

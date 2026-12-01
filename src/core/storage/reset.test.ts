@@ -14,6 +14,7 @@ async function clearAll(): Promise<void> {
 }
 
 beforeEach(async () => {
+  localStorage.clear();
   await switchDatabase(DEFAULT_DB_NAME);
   await clearAll();
 });

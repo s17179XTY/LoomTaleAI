@@ -343,7 +343,7 @@ await shot('u2-chatlist');
 
 report.logs = logs;
 report.pass =
-  report.chrome.bodyBg === (report.chrome.theme === 'dark' ? 'rgb(13, 13, 13)' : 'rgb(243, 246, 251)') &&
+  report.chrome.bodyBg === (report.chrome.theme === 'dark' ? 'rgb(13, 13, 13)' : 'rgb(255, 255, 255)') &&
   report.chrome.navButtonHeight >= 56 &&
   report.chrome.headerHasContextText === false &&
   report.hud.exists && report.hud.betweenInputAndSend &&

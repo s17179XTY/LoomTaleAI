@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { db, newId } from '../core/storage/db';
+import { readRecentPlays, recordRecentPlay } from './useRecentPlay';
 import { CHAT_IMAGE_ASSET_PREFIX, deleteChatMessages, validateChatImages, type ChatImage } from '../core/storage/chatImages';
 import { sniffImageMime } from '../core/storage/image';
 import type { ConfigRecord, MemoryOrigin, MemoryRecord, MessageRecord, ThinkingLevel } from '../core/storage/types';
@@ -165,7 +166,7 @@ export interface SessionState {
   cardUiHtml: string | null;
   memoryCount: number;
   memories: MemoryRecord[];
-  openChat: (chatId: string) => Promise<void>;
+  openChat: (chatId: string, trackVisit?: boolean) => Promise<void>;
   newChat: () => Promise<void>;
   renameChat: (chatId: string, title: string) => Promise<void>;
   deleteChat: (chatId: string) => Promise<void>;
@@ -185,7 +186,7 @@ export interface SessionState {
   init: () => Promise<void>;
   /** 換庫 / 清空本機資料 / 登出之後把整份會話狀態歸零（避免還顯示上一個帳號的卡片與對話） */
   reset: () => void;
-  openCard: (cardId: string) => Promise<void>;
+  openCard: (cardId: string, trackVisit?: boolean) => Promise<void>;
   reloadCard: () => Promise<void>;
   /** 換庫 / 同步之後把畫面上的資料重讀一次（沒有它就會「同步完 UI 沒更新」） */
   reload: () => Promise<void>;
@@ -911,28 +912,62 @@ export const useSession = create<SessionState>((set, get) => {
        * 使用者看到的就是「切页面 AI 回复被截停、回来没办法停」。
        */
       if (get().ready) return;
-      await db.open();
+      const target = db;
+      await target.open();
+      if (target !== db || get().ready) return;
       // 旧版的「近期/永久记忆」条目一律清掉（逐条删 → 产生墓碑 → 云端也会一起清）
       await migrateMemorySchema();
+      const visits = await readRecentPlays(target).catch(() => ({} as Awaited<ReturnType<typeof readRecentPlays>>));
+      const recent = Object.entries(visits).sort(([, a], [, b]) => b.playedAt - a.playedAt);
+      for (const [cardId, visit] of recent) {
+        if (target !== db || get().ready) return;
+        if ((await target.chats.get(visit.chatId))?.cardId !== cardId) continue;
+        if (target !== db || get().ready) return;
+        await get().openChat(visit.chatId, false);
+        if (get().ready) return;
+      }
+
+      // Upgrade fallback for devices that haven't collected visits yet; don't create a new chat if one can be opened.
+      const candidateChats = await target.chats.orderBy('updatedAt').reverse().toArray();
+      for (const chat of candidateChats) {
+        if (target !== db || get().ready) return;
+        await get().openChat(chat.id, false);
+        if (get().ready) return;
+      }
+      if (target !== db || get().ready) return;
       const cards = await listCards();
       for (const c of cards) {
         if (await loadCardPackage(c.id)) {
-          await get().openCard(c.id);
+          if (target !== db || get().ready) return;
+          await get().openCard(c.id, false);
           return;
         }
       }
+      if (target !== db || get().ready) return;
       const cardId = await ensureSeedCard();
-      await get().openCard(cardId);
+      if (target === db && !get().ready) await get().openCard(cardId, false);
     },
 
-    openCard: async (cardId: string) => {
+    openCard: async (cardId: string, trackVisit = true) => {
       if (currentAbort) return;
+      const target = db;
+      if (trackVisit) {
+        const visit = (await readRecentPlays(target).catch(() => null))?.[cardId];
+        if (target !== db || currentAbort) return;
+        if (visit && (await target.chats.get(visit.chatId))?.cardId === cardId) {
+          if (target !== db) return;
+          await get().openChat(visit.chatId);
+          if (get().cardId === cardId && get().chatId === visit.chatId) return;
+        }
+      }
       const card = await loadCardPackage(cardId);
+      if (target !== db) return;
       if (!card) {
         set({ ready: true, error: '这张卡片的数据不完整（多半来自旧版本）。请到「卡片」里删掉它，再重新导入或新建一张。' });
         return;
       }
-      const chats = await db.chats.where('cardId').equals(cardId).toArray();
+      const chats = await target.chats.where('cardId').equals(cardId).toArray();
+      if (target !== db || currentAbort) return;
       let chat = chats.sort((a, b) => b.updatedAt - a.updatedAt)[0];
       if (!chat) {
         const id = newId('chat_');
@@ -960,12 +995,12 @@ export const useSession = create<SessionState>((set, get) => {
       const thinkingLevel = resolveThinkingLevel(thinkingCfg, readChatThinkingValue(chat.vars));
       const rules = await loadRulesForChat(chat.id, card);
       const memories = await listSummaries(chat.id);
-      if (currentAbort) return;
+      if (currentAbort || target !== db) return;
       const inFlight = get().streaming || get().summarizing;
       const messages = inFlight
         ? get().messages
         : await recoverPartialReply(chat.id, await pathToLeaf(chat.id, chat.currentLeafId), chat.vars);
-      if (currentAbort) return;
+      if (currentAbort || target !== db) return;
       set({
         ready: true,
         cardId,
@@ -986,6 +1021,7 @@ export const useSession = create<SessionState>((set, get) => {
         draft: inFlight ? get().draft : '',
         streaming: inFlight ? get().streaming : false,
       });
+      if (trackVisit) await recordRecentPlay(cardId, chat.id, undefined, target);
     },
 
     reloadCard: async () => {
@@ -1003,11 +1039,11 @@ export const useSession = create<SessionState>((set, get) => {
       if (get().streaming) return;
       const { chatId, cardId } = get();
       if (chatId && (await db.chats.get(chatId).catch(() => undefined))) {
-        await get().openChat(chatId);
+        await get().openChat(chatId, false);
         return;
       }
       if (cardId && (await db.cards.get(cardId).catch(() => undefined))) {
-        await get().openCard(cardId);
+        await get().openCard(cardId, false);
         return;
       }
       set({
@@ -1120,11 +1156,13 @@ export const useSession = create<SessionState>((set, get) => {
         ready: true, cardId, card, cardName: card.json.name, chatId,
         messages: [], draft: '', streaming: false, error: null,
       });
+      await recordRecentPlay(cardId, chatId);
       await get().send(prompt);
     },
 
     send: async (text: string, images: readonly ChatImage[] = []) => {
-      const { chatId, card } = get();
+      const { chatId, card, cardId } = get();
+      const target = db;
       const clean = text.trim();
       const restore = { restoreInput: clean, restoreImages: images };
       // 压缩期间禁止发送：它要读当前上下文，中途发消息会让摘要对不上
@@ -1172,6 +1210,7 @@ export const useSession = create<SessionState>((set, get) => {
           await db.chats.update(chatId, { currentLeafId: userMsg.id, updatedAt: Date.now() });
         });
         inserted = true;
+        if (cardId) await recordRecentPlay(cardId, chatId, undefined, target);
         const historyPath = await pathToLeaf(chatId, userMsg.id);
         const before = historyPath.slice(0, -1);
         set({ messages: historyPath, draft: '', streaming: true, error: null });
@@ -1194,10 +1233,11 @@ export const useSession = create<SessionState>((set, get) => {
       summarizeAbort?.abort();
     },
 
-    openChat: async (chatId: string) => {
+    openChat: async (chatId: string, trackVisit = true) => {
       if (currentAbort) return;
-      const chat = await db.chats.get(chatId);
-      if (!chat) return;
+      const target = db;
+      const chat = await target.chats.get(chatId);
+      if (!chat || target !== db) return;
       const card = await loadCardPackage(chat.cardId);
       if (!card) return;
       const rules = await loadRulesForChat(chatId, card);
@@ -1206,15 +1246,16 @@ export const useSession = create<SessionState>((set, get) => {
       const thinkingCfg = activePreset?.preset.thinking;
       const thinkingLevels = availableThinkingLevels(thinkingCfg);
       const thinkingLevel = resolveThinkingLevel(thinkingCfg, readChatThinkingValue(chat.vars));
-      if (currentAbort) return;
+      if (currentAbort || target !== db) return;
       const recoveredPath = await recoverPartialReply(
         chatId,
         await pathToLeaf(chatId, chat.currentLeafId),
         chat.vars,
       );
-      if (currentAbort) return;
+      if (currentAbort || target !== db) return;
       set({
         ready: true, cardId: chat.cardId, card, cardName: card.json.name, chatId,
+        modelLabel: activePreset ? activePreset.provider.label + ' · ' + activePreset.preset.model : NO_MODEL_LABEL,
         thinkingLevels,
         thinkingLevel,
         messages: recoveredPath,
@@ -1224,6 +1265,7 @@ export const useSession = create<SessionState>((set, get) => {
         memoryCount: memories.length,
         draft: '', streaming: false, error: null,
       });
+      if (trackVisit) await recordRecentPlay(chat.cardId, chatId, undefined, target);
     },
 
     newChat: async () => {

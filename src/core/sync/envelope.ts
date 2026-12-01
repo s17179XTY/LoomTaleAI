@@ -10,6 +10,9 @@ export interface Envelope<T = unknown> {
 
 const IV_BYTES = 12;
 
+/** v1 密文前缀是随机 nonce；连同 rev 用于识别已应用的同一份信封。 */
+export const envelopeNonce = (ciphertext: string): string => ciphertext.slice(0, (IV_BYTES / 3) * 4);
+
 export async function generateDek(): Promise<CryptoKey> {
   return crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
 }

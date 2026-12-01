@@ -123,7 +123,7 @@ export default function Composer({
   };
 
   return (
-    <div className="dsh-tabbar px-3 pb-1 pt-2.5">
+    <div className="dsh-tabbar px-3 py-2">
       {images.length > 0 && (
         <div data-motion="popover" className="mb-2 flex flex-wrap gap-2">
           {images.map((image, index) => (

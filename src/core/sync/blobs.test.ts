@@ -4,7 +4,7 @@ import { createSyncClient } from './client';
 import { makeFakeServer, makeWorkerEnv, seedInvite } from '../../test/fake-server';
 import { testKV } from '../../../worker/test/helpers/kv';
 import { openDatabase, type DshDB } from '../storage/db';
-import { installSyncTap, pendingCount } from './outbox';
+import { applyWithoutOutbox, installSyncTap, pendingCount } from './outbox';
 import { pushPending, pullChanges, getRev } from './engine';
 import { plaintextOf, ensureBlobUploaded, ensureBlobLocal, needsBlob, MAX_BLOB_BATCH } from './blobs';
 import { deriveAuthKey, deriveMasterKey, deriveRecoveryAuthKey, deriveRecoveryKey, generateRecoveryCode, TEST_KDF } from './kdf';
@@ -156,7 +156,8 @@ describe('blob 引擎', () => {
 
     // 手動在 B 造出「只有信封」的狀態：明文還沒抓回來，只有 blobId
     const source = (await dbA.blobState.toArray())[0];
-    await dbB.cardFiles.put({ cardId: 'c1', path: 'ui/index.html', kind: 'html' });
+    await applyWithoutOutbox(dbB, ['cardFiles'], () =>
+      dbB.cardFiles.put({ cardId: 'c1', path: 'ui/index.html', kind: 'html' }));
     await dbB.blobState.put({
       blobId: source.blobId, kind: 'cardFile', state: 'remote',
       refId: 'c1:ui/index.html', size: source.size,

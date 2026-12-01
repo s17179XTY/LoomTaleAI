@@ -4,7 +4,7 @@ import { createSyncClient } from './client';
 import { makeFakeServer, makeWorkerEnv, seedInvite } from '../../test/fake-server';
 import { openDatabase, type DshDB } from '../storage/db';
 import { installSyncTap, pendingCount } from './outbox';
-import { syncNow, pushPending } from './engine';
+import { syncNow, pushPending, PUSH_BATCH } from './engine';
 import { deriveAuthKey, deriveMasterKey, deriveRecoveryAuthKey, deriveRecoveryKey, generateRecoveryCode, TEST_KDF } from './kdf';
 import { generateDek, wrapDek, unwrapDek, dekFingerprint } from './envelope';
 
@@ -44,7 +44,75 @@ async function account() {
 }
 
 describe('兩裝置整合（spec §12 驗收標準 2 / 4 / 7）', () => {
-  it('同一张聊天图片被重复发送时，第二台设备能解密取回每一条消息的图片', async () => {
+  it.each([['单个素材', [9 * 1024 * 1024]], ['多个素材合计', [3, 3, 3].map((m) => m * 1024 * 1024)]])(
+    '可完整同步 9 MiB（%s），第二台设备能解密取回',
+    async (_label, sizes) => {
+      const { client, dek } = await account();
+      const a = await device('large-a-' + rnd());
+      const b = await device('large-b-' + rnd());
+      for (const [i, size] of sizes.entries()) {
+        const bytes = new Uint8Array(size);
+        bytes[0] = i + 1;
+        bytes[size - 1] = 251;
+        await a.assets.put({ id: 'msgimg_large-' + i, mime: 'image/png', size, bytes: bytes.buffer });
+      }
+
+      const pushed = await syncNow({ db: a, client, dek, deviceId: 'a' });
+      expect(pushed.pushed).toBe(sizes.length);
+      expect(await pendingCount(a)).toBe(0);
+      const pulled = await syncNow({ db: b, client, dek, deviceId: 'b' });
+      expect(pulled.blobsFetched).toBe(sizes.length);
+      expect(pulled.blobsPending).toBe(0);
+      for (const [i, size] of sizes.entries()) {
+        const asset = await b.assets.get('msgimg_large-' + i);
+        expect(asset?.bytes?.byteLength).toBe(size);
+        const bytes = new Uint8Array(asset!.bytes!);
+        expect([bytes[0], bytes[size - 1]]).toEqual([i + 1, 251]);
+      }
+      a.close();
+      b.close();
+    },
+  );
+
+  it('单个素材或记录超限时保留原件和队列，不阻塞其他有效记录', async () => {
+    const { env, client, dek } = await account();
+    const a = await device('oversize-a-' + rnd());
+    const big = new ArrayBuffer(16 * 1024 * 1024 + 1);
+    await a.assets.put({ id: 'msgimg_oversize', mime: 'image/png', size: big.byteLength, bytes: big });
+    await a.settings.bulkPut([
+      { key: 'a_oversize', value: 'x'.repeat(300 * 1024) },
+      { key: 'b_allowed', value: 'small' },
+    ]);
+
+    const result = await syncNow({ db: a, client, dek, deviceId: 'a' });
+    expect(result.pushed).toBe(1);
+    expect(result.blocked).toMatchObject({ blob_too_large: 1, row_too_large: 1 });
+    expect((await a.syncOutbox.toArray()).map(({ id }) => id)).toEqual(['msgimg_oversize', 'a_oversize']);
+    expect((await a.assets.get('msgimg_oversize'))?.bytes?.byteLength).toBe(big.byteLength);
+    expect((await a.settings.get('a_oversize'))?.value).toHaveLength(300 * 1024);
+    expect(await env.DB.prepare('SELECT id FROM records').first('id')).toBe('b_allowed');
+    a.close();
+  });
+
+  it('首批全是超限记录时依旧推进扫描位置，下轮处理后面的正常改动', async () => {
+    const { client, dek } = await account();
+    const db = await device('outbox-resume-' + rnd());
+    const ctx = { db, client, dek, deviceId: 'a' };
+    const largeValue = 'z'.repeat(200 * 1024);
+    await db.settings.bulkPut(Array.from({ length: PUSH_BATCH }, (_, i) => ({ key: 'large-' + i, value: largeValue })));
+    await db.settings.put({ key: 'valid', value: 'upload' });
+
+    const first = await syncNow(ctx, { maxPushBatches: 1 });
+    expect(first.pushed).toBe(0);
+    expect(first.blocked.row_too_large).toBe(PUSH_BATCH);
+    expect(await db.syncOutbox.count()).toBe(PUSH_BATCH + 1);
+    const second = await syncNow(ctx, { maxPushBatches: 1 });
+    expect(second.pushed).toBe(1);
+    expect(await db.syncOutbox.count()).toBe(PUSH_BATCH);
+    db.close();
+  });
+
+  it('同一张聊天图片只下载一次，第二台设备能取回每一条消息的附件', async () => {
     const { client, dek } = await account();
     const dbA = await device(`chat-images-a-${rnd()}`);
     const dbB = await device(`chat-images-b-${rnd()}`);
@@ -60,7 +128,12 @@ describe('兩裝置整合（spec §12 驗收標準 2 / 4 / 7）', () => {
     expect(uploaded).toHaveLength(1);
     const ciphertext = await client.getBlob(uploaded[0].blobId);
     expect(new TextDecoder().decode(ciphertext?.slice(0, 5))).toBe('DSHB1');
-    await syncNow({ db: dbB, client, dek, deviceId: 'dev_b' });
+    let downloads = 0;
+    await syncNow({
+      db: dbB, dek, deviceId: 'dev_b',
+      client: { ...client, getBlob: (id) => { downloads += 1; return client.getBlob(id); } },
+    });
+    expect(downloads).toBe(1);
     for (const id of ['m1', 'm2']) {
       const msg = await dbB.messages.get(id);
       const img = await dbB.assets.get(msg!.imageAssetIds![0]);

@@ -3,7 +3,7 @@ import {
   authenticate, handleChangePassword, handleCreateInvite, handleListDevices, handleLogin, handleLogout, handleMe,
   handleRecoverFinish, handleRecoverStart, handleRefresh, handleRegister, handleRevokeDevice,
 } from './auth';
-import { handleGetBlob, handlePutBlob } from './blob';
+import { blobTooLarge, handleGetBlob, handlePutBlob, MAX_BLOB_BYTES } from './blob';
 import { fail, type ApiReply } from './http';
 import { handlePull, handlePush } from './sync';
 import type { Env } from './types';
@@ -56,6 +56,38 @@ async function readJson(request: Request): Promise<unknown> {
   }
 }
 
+/** 二进制请求必须限量读取，不能信任 Content-Length 或直接缓冲完整请求体。 */
+async function readBlob(request: Request): Promise<ArrayBuffer | null> {
+  const declared = Number(request.headers.get('content-length'));
+  if (declared > MAX_BLOB_BYTES) return null;
+  const reader = request.body?.getReader();
+  if (!reader) return new ArrayBuffer(0);
+
+  let bytes = new Uint8Array(Number.isSafeInteger(declared) && declared > 0 ? declared : 0);
+  let size = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      const end = size + chunk.value.byteLength;
+      if (end > MAX_BLOB_BYTES) {
+        void reader.cancel().catch(() => undefined);
+        return null;
+      }
+      if (end > bytes.byteLength) {
+        const expanded = new Uint8Array(Math.min(MAX_BLOB_BYTES, Math.max(end, bytes.byteLength * 2)));
+        expanded.set(bytes.subarray(0, size));
+        bytes = expanded;
+      }
+      bytes.set(chunk.value, size);
+      size = end;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return size === bytes.byteLength ? bytes.buffer : bytes.slice(0, size).buffer;
+}
+
 export async function route(request: Request, env: Env, now = Date.now()): Promise<Response> {
   const url = new URL(request.url);
   const cors = corsHeaders(env, request.headers.get('origin'));
@@ -103,7 +135,8 @@ export async function route(request: Request, env: Env, now = Date.now()): Promi
     if (!auth) return toResponse(fail(401, 'unauthorized', '請先登入'), cors);
     const blobId = decodeURIComponent(blobMatch[1]);
     if (method === 'PUT') {
-      const bytes = await request.arrayBuffer();
+      const bytes = await readBlob(request);
+      if (bytes === null) return toResponse(blobTooLarge(), cors);
       const replace = url.searchParams.get('replace') === '1';
       return toResponse(await handlePutBlob(env, auth.userId, blobId, bytes, now, replace), cors);
     }

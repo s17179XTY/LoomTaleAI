@@ -6,6 +6,12 @@
 
 html, body, #root { height: 100%; }
 
+/* Match the theme-color hint at the edge of the web view and behind the top safe area. */
+html {
+  background: var(--dsh-top);
+  color-scheme: var(--dsh-native-scheme);
+}
+
 /* 手机版不显示滚动条：否则出现滚动条时整屏内容会被挤窄 */
 * { scrollbar-width: none; }
 *::-webkit-scrollbar { width: 0; height: 0; display: none; }
@@ -14,8 +20,8 @@ textarea::-webkit-scrollbar { display: none; }
 body {
   margin: 0;
   overflow: hidden;
-  /* 状态栏那一条显示的是页面底色：跟顶栏一样留白，否则会比下面灰一截 */
-  background: var(--dsh-bg);
+  /* 与顶栏同色；游玩背景单独使用 --dsh-bg。 */
+  background: var(--dsh-shell-bg);
   color: var(--dsh-ink);
   font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -32,7 +38,7 @@ body {
   height: 100dvh;
   overflow: hidden;
   position: relative;
-  background: var(--dsh-bg);
+  background: var(--dsh-shell-bg);
 }
 
 /*
@@ -84,7 +90,7 @@ body {
   align-items: center;
   justify-content: center;
   border-radius: 9999px;
-  background: linear-gradient(180deg, var(--dsh-blue-light), var(--dsh-blue));
+  background: var(--dsh-primary-fill);
   color: var(--dsh-action-ink);
   font-weight: 600;
   box-shadow: var(--dsh-shadow-btn);
@@ -165,7 +171,6 @@ body {
 
 .dsh-header {
   background: var(--dsh-top);
-  backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--dsh-line);
 }
 /* 顶栏要伸进状态栏底下（不然刘海那一条会是页面底色，比顶栏灰） */

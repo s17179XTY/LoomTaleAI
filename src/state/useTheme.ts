@@ -3,7 +3,7 @@ import { useLayoutEffect, useSyncExternalStore } from 'react';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export const THEME_MODE_KEY = 'loomtale.classic.theme';
 const SYSTEM_DARK = '(prefers-color-scheme: dark)';
-const THEME_COLORS = { light: '#F3F6FB', dark: '#0D0D0D' } as const;
+const THEME_COLORS = { light: '#FFFFFF', dark: '#0D0D0D' } as const;
 const subscribers = new Set<() => void>();
 let temporaryMode: ThemeMode | undefined;
 

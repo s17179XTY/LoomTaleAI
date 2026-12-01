@@ -1,21 +1,22 @@
 /* One short motion at the point of interaction. No layout properties are animated. */
 :root {
   --dsh-motion-fast: 120ms;
-  --dsh-motion-mid: 160ms;
+  --dsh-motion-mid: 180ms;
+  --dsh-motion-page: 220ms;
   --dsh-motion-panel: 200ms;
   --dsh-motion-out: cubic-bezier(.22, .75, .3, 1);
 }
 
 @keyframes dsh-motion-page {
-  from { opacity: .72; }
+  from { opacity: .48; }
   to { opacity: 1; }
 }
 @keyframes dsh-motion-popover {
-  from { opacity: 0; translate: 0 4px; }
+  from { opacity: .15; translate: 0 6px; }
   to { opacity: 1; translate: 0 0; }
 }
 @keyframes dsh-motion-panel {
-  from { opacity: .3; translate: 0 9px; }
+  from { opacity: .2; translate: 0 12px; }
   to { opacity: 1; translate: 0 0; }
 }
 @keyframes dsh-motion-backdrop {
@@ -25,7 +26,7 @@
 
 .dsh-shell [data-motion="page"] {
   /* Opacity alone does not move the viewport anchor of the nested fixed sheets. */
-  animation: dsh-motion-page var(--dsh-motion-mid) var(--dsh-motion-out);
+  animation: dsh-motion-page var(--dsh-motion-page) var(--dsh-motion-out);
 }
 .dsh-shell :is([data-motion="popover"], [data-motion="message"], [data-motion="toast"]) {
   animation: dsh-motion-popover var(--dsh-motion-mid) var(--dsh-motion-out);

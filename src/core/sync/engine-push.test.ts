@@ -3,8 +3,8 @@ import { describe, it, expect } from 'vitest';
 import { createSyncClient } from './client';
 import { makeFakeServer, makeWorkerEnv, seedInvite } from '../../test/fake-server';
 import { openDatabase, type DshDB } from '../storage/db';
-import { installSyncTap, setApplyingRemote, pendingCount } from './outbox';
-import { pushPending, getSyncState, getRev } from './engine';
+import { installSyncTap, applyWithoutOutbox, pendingCount } from './outbox';
+import { pushPending, pullChanges, getSyncState, getRev } from './engine';
 import { deriveAuthKey, deriveMasterKey, deriveRecoveryAuthKey, deriveRecoveryKey, generateRecoveryCode, TEST_KDF } from './kdf';
 import { generateDek, wrapDek, decryptEnvelope } from './envelope';
 
@@ -143,9 +143,7 @@ describe('engine push', () => {
     await pushPending({ db: dbA, client, dek, deviceId: 'dev_a' });
 
     // B 模擬「已經拉取過 rev 1」：內容與版本都對齊
-    setApplyingRemote(true);
-    await dbB.settings.put({ key: 'k', value: 'v1' });
-    setApplyingRemote(false);
+    await applyWithoutOutbox(dbB, ['settings'], () => dbB.settings.put({ key: 'k', value: 'v1' }));
     await dbB.syncRev.put({ kind: 'setting', id: 'k', rev: 1 });
 
     // A 又改一次 → 雲端 rev 2
@@ -166,6 +164,68 @@ describe('engine push', () => {
     // LWW：雲端最終是 B 的 v3、rev 3；B 本地版本也記到 3
     expect(await getRev(dbB, 'setting', 'k')).toBe(3);
     expect((await dbB.settings.get('k'))?.value).toBe('v3');
+  });
+
+  it('请求等待期间重新编辑的版本继续待同步，不被回执或回拉覆盖', async () => {
+    const { client, dek } = await setupAccount();
+    const db = await freshDevice(`push-during-edit-${rnd()}`);
+    const ctx = { db, client, dek, deviceId: 'dev_a' };
+    await db.settings.put({ key: 'k', value: '旧编辑' });
+    await pushPending({
+      ...ctx,
+      client: { ...client, async push(payload) {
+        await db.settings.put({ key: 'k', value: '请求期间的新编辑' });
+        return client.push(payload);
+      } },
+    });
+    await pullChanges(ctx);
+    expect((await db.settings.get('k'))?.value).toBe('请求期间的新编辑');
+    expect(await pendingCount(db)).toBe(1);
+    await pushPending(ctx);
+    expect(await getRev(db, 'setting', 'k')).toBe(2);
+    expect(await pendingCount(db)).toBe(0);
+  });
+
+  it('另一分页已经确认队列时，较晚的回执不能错误跳过云端版本', async () => {
+    const { client, dek } = await setupAccount();
+    const name = `push-two-tabs-${rnd()}`;
+    const first = await freshDevice(name);
+    const second = await freshDevice(name);
+    const a = { db: first, client, dek, deviceId: 'tab_a' };
+    const b = { db: second, client, dek, deviceId: 'tab_b' };
+    await first.settings.put({ key: 'k', value: '分页 A 的版本' });
+    await pushPending({
+      ...a,
+      client: { ...client, async push(payload) {
+        await second.settings.put({ key: 'k', value: '分页 B 的版本' });
+        await pushPending(b);
+        return client.push(payload);
+      } },
+    });
+    expect(await pendingCount(first)).toBe(0);
+    await pullChanges(a);
+    expect((await first.settings.get('k'))?.value).toBe('分页 A 的版本');
+    const copies = await first.syncConflicts.toArray();
+    expect(copies).toHaveLength(1);
+    const copy = await decryptEnvelope<{ value: string }>(dek, 'setting', 'k', copies[0].ciphertext);
+    expect(copy.data.value).toBe('分页 B 的版本');
+  });
+
+  it('云空间中途用尽时确认已落库的项目，保留没上传的项目', async () => {
+    const { env, client, dek } = await setupAccount();
+    const db = await freshDevice(`push-limited-${rnd()}`);
+    const ctx = { db, client, dek, deviceId: 'dev_a' };
+    await env.DB.prepare('UPDATE users SET quota_bytes = 320').run();
+    await db.settings.bulkPut([{ key: 'a-small', value: '1' }, { key: 'z-big', value: '大'.repeat(300) }]);
+
+    await expect(pushPending(ctx)).rejects.toMatchObject({ code: 'quota_exceeded' });
+    expect((await db.syncOutbox.toArray()).map((e) => e.id)).toEqual(['z-big']);
+    expect(await getRev(db, 'setting', 'a-small')).toBe(1);
+
+    await env.DB.prepare('UPDATE users SET quota_bytes = 4096').run();
+    expect(await pushPending(ctx)).toEqual({ pushed: 1, conflicts: 0 });
+    expect(await getRev(db, 'setting', 'a-small')).toBe(1);
+    expect(await pendingCount(db)).toBe(0);
   });
 
   it('getSyncState 會記住 deviceId 與游標', async () => {

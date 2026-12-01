@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import type { CardRecord } from '../../core/storage/types';
 
 type IconType = 'search' | 'close' | 'sort' | 'select' | 'more' | 'grip' | 'up' | 'down' | 'chevron';
@@ -23,7 +23,25 @@ export function LibraryIcon({ icon }: { icon: IconType }) {
   );
 }
 
-interface Drag { id: string; pointerId: number; x: number; y: number; list: HTMLElement; frame: number }
+interface OrderSlot { id: string; top: number; bottom: number }
+
+interface Drag {
+  id: string;
+  pointerId: number;
+  x: number;
+  y: number;
+  startY: number;
+  startScrollTop: number;
+  list: HTMLElement;
+  row: HTMLElement;
+  slots: OrderSlot[];
+  frame: number;
+}
+
+const ORDER_ROW = '[data-card-reorder-row]';
+const EDGE = 34;
+const EDGE_SPEED = 9;
+const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
 export function CardReorder({ cards, move }: {
   cards: readonly CardRecord[];
@@ -32,35 +50,107 @@ export function CardReorder({ cards, move }: {
   const [dragging, setDragging] = useState<string | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const active = useRef<Drag | null>(null);
-  useEffect(() => () => {
-    if (active.current) window.cancelAnimationFrame(active.current.frame);
-    active.current = null;
+  const beforeMove = useRef<Map<HTMLElement, number> | null>(null);
+  const settles = useRef(new Set<Animation>());
+
+  useEffect(() => {
+    const animations = settles.current;
+    return () => {
+      const drag = active.current;
+      if (drag) window.cancelAnimationFrame(drag.frame);
+      active.current = null;
+      for (const animation of animations) animation.cancel();
+      animations.clear();
+    };
   }, []);
 
-  function hit(drag: Drag) {
-    const el = document.elementFromPoint(drag.x, drag.y)?.closest<HTMLElement>('[data-card-reorder-row]');
-    return el && drag.list.contains(el) ? el.dataset.cardReorderRow ?? null : null;
+  // Snapshot before React updates the order, then ease each row from its
+  // previous visual position to its new layout position before paint.
+  function capturePositions(list: HTMLElement) {
+    beforeMove.current = reducedMotion() ? null : new Map(
+      Array.from(list.querySelectorAll<HTMLElement>(ORDER_ROW), (row) => [row, row.getBoundingClientRect().top]),
+    );
+    for (const animation of settles.current) animation.cancel();
+    settles.current.clear();
+  }
+
+  useLayoutEffect(() => {
+    const previous = beforeMove.current;
+    beforeMove.current = null;
+    if (!previous || reducedMotion()) return;
+
+    const distances = Array.from(previous, ([row, oldTop]) => ({
+      row, delta: oldTop - row.getBoundingClientRect().top,
+    }));
+    for (const { row, delta } of distances) {
+      if (!row.isConnected || Math.abs(delta) < 1 || typeof row.animate !== 'function') continue;
+      const animation = row.animate([
+        { transform: 'translateY(' + delta + 'px)' }, { transform: 'translateY(0)' },
+      ], { duration: 190, easing: 'cubic-bezier(.22,.75,.3,1)' });
+      settles.current.add(animation);
+      animation.addEventListener('finish', () => settles.current.delete(animation), { once: true });
+    }
+  }, [cards, dragging]);
+
+  function updateDrag(drag: Drag, bounds = drag.list.getBoundingClientRect()) {
+    // Scroll offset keeps the row directly underneath the same grip point
+    // even while the list scrolls at an edge. Transform doesn't move its slot.
+    const offset = drag.y - drag.startY + drag.list.scrollTop - drag.startScrollTop;
+    drag.row.style.setProperty('--card-drag-y', offset + 'px');
+
+    if (drag.x < bounds.left || drag.x > bounds.right || drag.y < bounds.top || drag.y > bounds.bottom) {
+      setOver(null);
+      return null;
+    }
+    const y = drag.y - bounds.top + drag.list.scrollTop;
+    // Compare only to the original slots, never the transformed row under
+    // the pointer. Otherwise it would obscure every potential destination.
+    const slot = drag.slots.find(({ top, bottom }, index) =>
+      (index === 0 || y >= (drag.slots[index - 1].bottom + top) / 2) &&
+      (index === drag.slots.length - 1 || y < (bottom + drag.slots[index + 1].top) / 2),
+    );
+    const target = slot && slot.id !== drag.id ? slot.id : null;
+    setOver(target);
+    return target;
   }
 
   function advance() {
     const drag = active.current;
     if (!drag) return;
-    const { top, bottom } = drag.list.getBoundingClientRect();
-    if (drag.y >= top && drag.y <= bottom) {
-      if (drag.y - top < 34) drag.list.scrollTop -= 9;
-      if (bottom - drag.y < 34) drag.list.scrollTop += 9;
+    const bounds = drag.list.getBoundingClientRect();
+    if (drag.x >= bounds.left && drag.x <= bounds.right && drag.y >= bounds.top && drag.y <= bounds.bottom) {
+      if (drag.y - bounds.top < EDGE) drag.list.scrollTop -= EDGE_SPEED;
+      else if (bounds.bottom - drag.y < EDGE) drag.list.scrollTop += EDGE_SPEED;
     }
-    setOver(hit(drag));
+    updateDrag(drag, bounds);
     drag.frame = window.requestAnimationFrame(advance);
   }
 
   function start(event: PointerEvent<HTMLButtonElement>, id: string) {
     if (event.button !== 0 || active.current) return;
     const list = event.currentTarget.closest('main');
-    if (!list) return;
+    const row = event.currentTarget.closest<HTMLElement>(ORDER_ROW);
+    if (!list || !row) return;
+
+    event.preventDefault();
+    if (event.pointerType === 'mouse') event.currentTarget.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (selection && (list.contains(selection.anchorNode) || list.contains(selection.focusNode))) {
+      selection.removeAllRanges();
+    }
+    for (const animation of settles.current) animation.cancel();
+    settles.current.clear();
+
+    const origin = list.getBoundingClientRect().top - list.scrollTop;
+    const slots = Array.from(list.querySelectorAll<HTMLElement>(ORDER_ROW), (item) => {
+      const { top, bottom } = item.getBoundingClientRect();
+      return { id: item.dataset.cardReorderRow!, top: top - origin, bottom: bottom - origin };
+    });
+
     event.currentTarget.setPointerCapture(event.pointerId);
     active.current = {
-      id, pointerId: event.pointerId, x: event.clientX, y: event.clientY, list,
+      id, pointerId: event.pointerId, x: event.clientX, y: event.clientY, startY: event.clientY,
+      startScrollTop: list.scrollTop, list, row, slots,
       frame: window.requestAnimationFrame(advance),
     };
     setDragging(id);
@@ -71,26 +161,30 @@ export function CardReorder({ cards, move }: {
     if (!drag || drag.pointerId !== event.pointerId) return;
     drag.x = event.clientX;
     drag.y = event.clientY;
-    return drag;
+    return updateDrag(drag);
   }
 
   function finish(event: PointerEvent<HTMLButtonElement>, drop = false) {
-    const drag = position(event);
-    if (!drag) return;
+    const drag = active.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+
+    const target = drop ? position(event) : null;
     window.cancelAnimationFrame(drag.frame);
+    capturePositions(drag.list);
+    drag.row.style.removeProperty('--card-drag-y');
     active.current = null;
     setDragging(null);
     setOver(null);
-    if (drop) {
-      const target = hit(drag);
-      if (target) move(drag.id, target);
-    }
+    if (target) move(drag.id, target);
   }
 
   return cards.map((card, index) => {
-    const step = (offset: number) => {
+    const step = (offset: number, control: HTMLElement) => {
       const target = cards[index + offset];
-      if (target) move(card.id, target.id);
+      const list = control.closest('main');
+      if (!target || !list || active.current) return;
+      capturePositions(list);
+      move(card.id, target.id);
     };
     return (
       <article key={card.id} data-card-reorder-row={card.id}
@@ -102,8 +196,9 @@ export function CardReorder({ cards, move }: {
           onKeyDown={(event) => {
             if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
             event.preventDefault();
-            step(event.key === 'ArrowUp' ? -1 : 1);
+            step(event.key === 'ArrowUp' ? -1 : 1, event.currentTarget);
           }}
+          onContextMenu={(event) => event.preventDefault()}
           onPointerDown={(event) => start(event, card.id)}
           onPointerMove={position} onPointerUp={(event) => finish(event, true)}
           onPointerCancel={finish} onLostPointerCapture={finish}
@@ -114,9 +209,9 @@ export function CardReorder({ cards, move }: {
           {card.author && <span className="card-library-author">{card.author}</span>}
         </div>
         <button type="button" className="dsh-chip card-library-icon-control" aria-label={'上移：' + card.name}
-          disabled={index === 0} onClick={() => step(-1)}><LibraryIcon icon="up" /></button>
+          disabled={index === 0} onClick={(event) => step(-1, event.currentTarget)}><LibraryIcon icon="up" /></button>
         <button type="button" className="dsh-chip card-library-icon-control" aria-label={'下移：' + card.name}
-          disabled={index === cards.length - 1} onClick={() => step(1)}><LibraryIcon icon="down" /></button>
+          disabled={index === cards.length - 1} onClick={(event) => step(1, event.currentTarget)}><LibraryIcon icon="down" /></button>
       </article>
     );
   });

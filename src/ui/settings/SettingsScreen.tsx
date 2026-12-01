@@ -447,7 +447,7 @@ export default function SettingsScreen() {
           {testMsg && <div className="mb-2 rounded-xl bg-black/5 px-3 py-2 text-[12px] text-slate-600">{testMsg}</div>}
 
           {form && (
-            <div className="dsh-card mb-2 space-y-2.5 p-3.5">
+            <div data-motion="popover" className="dsh-card mb-2 space-y-2.5 p-3.5">
               <input className={inputClass} placeholder="服务商名称" value={form.label}
                 onChange={(e) => setForm({ ...form, label: e.target.value })} />
               <select className={inputClass} value={form.protocol}
@@ -509,7 +509,7 @@ export default function SettingsScreen() {
           })}
 
           {presetOpen && (
-            <div className="dsh-card mt-2 space-y-2.5 p-3.5">
+            <div data-motion="popover" className="dsh-card mt-2 space-y-2.5 p-3.5">
               <select className={inputClass} value={presetProvider}
                 onChange={(e) => {
                   setPresetProvider(e.target.value);

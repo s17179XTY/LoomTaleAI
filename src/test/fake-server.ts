@@ -12,8 +12,12 @@ export function makeWorkerEnv(): Env {
 /** 把 Worker 的 route() 包成 fetch 形狀，於是前端程式碼完全不知道自己在跟假伺服器講話 */
 export function makeFakeServer(env: Env): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = new Request(String(input), init);
-    return route(request, env);
+    // jsdom 的 AbortSignal 与 Node Request 来自不同 realm；生产 fetch 没有这个问题。
+    const { signal, ...requestInit } = init ?? {};
+    signal?.throwIfAborted();
+    const response = await route(new Request(String(input), requestInit), env);
+    signal?.throwIfAborted();
+    return response;
   }) as typeof fetch;
 }
 
