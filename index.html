@@ -12,7 +12,7 @@
         try { mode = localStorage.getItem('loomtale.classic.theme'); } catch {}
         const dark = mode === 'dark' || (mode !== 'light' && globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches);
         document.documentElement.dataset.dshTheme = dark ? 'dark' : 'light';
-        document.querySelector('meta[name="theme-color"]').content = dark ? '#0D0D0D' : '#FFFFFF';
+        document.querySelector('meta[name="theme-color"]').content = dark ? '#151515' : '#FFFFFF';
       })();
     </script>
     <meta name="apple-mobile-web-app-capable" content="yes" />

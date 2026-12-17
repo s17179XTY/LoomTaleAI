@@ -332,10 +332,14 @@ await sleep(1200);
 await openViaMenu('对话');
 report.chatList = await evaluate(`(() => {
   const rename = document.querySelectorAll('[aria-label^="改名"]');
-  const del = document.querySelectorAll('[aria-label^="删除"]');
-  const svgs = document.querySelectorAll('[aria-label^="改名"] svg, [aria-label^="删除"] svg');
+  const more = Array.from(document.querySelectorAll('[data-chat-more]'));
+  const actions = () => document.querySelector('[aria-label="对话操作"]');
+  const hiddenBefore = !actions();
+  more[0]?.click();
+  const labels = Array.from(actions()?.querySelectorAll('button') ?? [], (button) => button.textContent.trim());
   return {
-    renameIcons: rename.length, deleteIcons: del.length, svgIcons: svgs.length,
+    renameIcons: rename.length, moreIcons: more.filter((button) => button.querySelector('svg')).length,
+    hiddenBefore, labels, countAfter: document.querySelectorAll('[data-chat-drag-row]').length,
     numberedName: /对话\\d/.test(document.body.innerText),
   };
 })()`);
@@ -343,7 +347,7 @@ await shot('u2-chatlist');
 
 report.logs = logs;
 report.pass =
-  report.chrome.bodyBg === (report.chrome.theme === 'dark' ? 'rgb(13, 13, 13)' : 'rgb(255, 255, 255)') &&
+  report.chrome.bodyBg === (report.chrome.theme === 'dark' ? 'rgb(21, 21, 21)' : 'rgb(255, 255, 255)') &&
   report.chrome.navButtonHeight >= 56 &&
   report.chrome.headerHasContextText === false &&
   report.hud.exists && report.hud.betweenInputAndSend &&
@@ -365,7 +369,9 @@ report.pass =
   report.scrollUp.top && !report.scrollUp.bottom && report.scrollUp.iconOnly && report.scrollUp.hasSvg &&
   report.plusButton.exists && report.plusButton.iconOnly &&
   report.plusButton.chatsAfter === report.plusButton.chatsBefore + 1 &&
-  report.chatList.renameIcons > 0 && report.chatList.deleteIcons > 0 && report.chatList.svgIcons > 0 &&
+  report.chatList.renameIcons > 0 && report.chatList.moreIcons > 0 && report.chatList.hiddenBefore &&
+  report.chatList.countAfter === report.chatList.renameIcons &&
+  ['复制对话', '导出对话', '删除对话'].every((label) => report.chatList.labels.includes(label)) &&
   report.chatList.numberedName &&
   logs.length === 0;
 

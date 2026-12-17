@@ -27,6 +27,12 @@ if (typeof URL.createObjectURL !== 'function') {
   });
 }
 
+// 浏览器原生的 <dialog> 元素（不是 window.confirm）；jsdom 未实现 top layer。
+if (typeof HTMLDialogElement.prototype.showModal !== 'function') {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  HTMLDialogElement.prototype.close = function () { this.open = false; };
+}
+
 afterEach(() => {
   cleanup();
 });

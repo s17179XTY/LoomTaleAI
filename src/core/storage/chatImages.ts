@@ -47,8 +47,7 @@ export function validateChatImages(images: readonly ChatImage[]): void {
 }
 
 /** 聊天素材由单条消息拥有（不会与卡片或其他消息共享 asset ID）。 */
-export async function deleteChatMessages(messages: MessageRecord[]): Promise<void> {
-  const target = db;
+export async function deleteChatMessages(messages: MessageRecord[], target = db): Promise<void> {
   await target.transaction('rw', target.assets, target.messages, async () => {
     await target.messages.bulkDelete(messages.map((m) => m.id));
     const assetIds = messages.flatMap((m) => (m.imageAssetIds ?? []).filter((id) => id.startsWith(CHAT_IMAGE_ASSET_PREFIX)));

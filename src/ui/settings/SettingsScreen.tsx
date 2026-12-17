@@ -17,6 +17,7 @@ import { resetSettingCache, useSetting, useSettingFlag } from '../../state/useSe
 import { useData } from '../../state/useData';
 import { useSession } from '../../state/useSession';
 import { useNav } from '../../state/useNav';
+import { useClassicDialog } from '../components/ClassicDialog';
 import AccountSection from './AccountSection';
 import { resetSyncMemory, useSync } from '../../state/useSync';
 import { useComposer } from '../../state/useComposer';
@@ -87,6 +88,7 @@ export default function SettingsScreen() {
   const [summaryBatch, setSummaryBatch] = useState('1');
   const [summaryTrigger, setSummaryTrigger] = useState(String(DEFAULT_SUMMARY_TRIGGER));
   const showToast = useNav((s) => s.showToast);
+  const { confirm, dialog } = useClassicDialog();
   const reloadCard = useSession((s) => s.reloadCard);
   const reloadSession = useSession((s) => s.reload);
   const refreshModelLabel = useSession((s) => s.refreshModelLabel);
@@ -290,10 +292,12 @@ export default function SettingsScreen() {
 
   /** 恢復預設設定：保留服務商與模型配置，其餘設定回到出廠值 */
   const onResetSettings = async () => {
-    const okToReset = window.confirm(
-      '恢复默认设置？\n\n会清掉：记忆条数、全局提示词 / 前置词 / 后置词、字号、记忆托管开关。\n会保留：服务商与模型配置（含 API Key）、卡片、对话、记忆库、正则脚本。',
+    const target = db;
+    const okToReset = await confirm('恢复默认设置？',
+      '会清掉：记忆条数、全局提示词 / 前置词 / 后置词、字号、记忆托管开关。\n会保留：服务商与模型配置（含 API Key）、卡片、对话、记忆库、正则脚本。',
+      '恢复设置',
     );
-    if (!okToReset) return;
+    if (!okToReset || target !== db) return;
     await resetSettings();
     resetSettingCache();
     await refresh();
@@ -303,10 +307,12 @@ export default function SettingsScreen() {
 
   /** 恢復預設卡片：無條件用內置卡片包覆蓋內置示範卡 */
   const onResetCards = async () => {
-    const okToReset = window.confirm(
-      '恢复默认卡片？\n\n「性癖大图鉴 · 寻找新XP」这一张内置卡会被还原成出厂状态（提示词、互动页、空世界书）。\n你自己导入或新建的卡片不受影响。',
+    const target = db;
+    const okToReset = await confirm('恢复默认卡片？',
+      '「性癖大图鉴 · 寻找新XP」这一张内置卡会被还原成出厂状态（提示词、互动页、空世界书）。\n你自己导入或新建的卡片不受影响。',
+      '恢复卡片',
     );
-    if (!okToReset) return;
+    if (!okToReset || target !== db) return;
     await resetDefaultCards();
     await reloadCard();
     await reloadSession();
@@ -314,6 +320,7 @@ export default function SettingsScreen() {
   };
 
   const onClearLocal = async () => {
+    const target = db;
     let summary: Awaited<ReturnType<typeof localDataSummary>> | null = null;
     try {
       summary = await localDataSummary();
@@ -321,8 +328,6 @@ export default function SettingsScreen() {
       summary = null;
     }
     const lines = [
-      '清空本机所有数据？',
-      '',
       '会删除这台装置上：',
       '· 本程式「所有帐号」的本地数据库（含以前登录过的帐号）',
       '· 登录状态（会退出登录，并撤销云端的这台装置 session）',
@@ -334,7 +339,7 @@ export default function SettingsScreen() {
       '云端资料不受影响；之后重新登录会从云端同步回来。',
       '内置示范卡会在下次进入「游玩」时自动重建（看到 1 张内置卡是正常的，不是没清干净）。',
     );
-    if (!window.confirm(lines.join('\n'))) return;
+    if (target !== db || !await confirm('清空本机所有数据？', lines.join('\n'), '确认清空') || target !== db) return;
 
     // 先盡量撤掉雲端 session，再清本機：否則「已登入的裝置」清單會一直留著這台
     try {
@@ -939,6 +944,7 @@ export default function SettingsScreen() {
           </div>
         </section>
       </main>
+      {dialog}
     </div>
   );
 }

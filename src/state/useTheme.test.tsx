@@ -6,7 +6,7 @@ import { THEME_MODE_KEY, useBindTheme, useTheme } from './useTheme';
 
 const darkMedia = '(prefers-color-scheme: dark)';
 const lightColor = '#FFFFFF';
-const darkColor = '#0D0D0D';
+const darkColor = '#151515';
 
 function systemColor(dark: boolean) {
   const listeners = new Set<() => void>();
@@ -106,37 +106,39 @@ describe('Classic 的主题偏好', () => {
     }
   });
 
-  it('深色的应用外壳和主交互为中性黑灰，浅色仍使用雾蓝', () => {
+  it('深色方案 B 使用柔和灰阶，浅色仍使用原配色', () => {
     const styles = readFileSync('src/ui/theme.css', 'utf8');
     const dark = /:root\[data-dsh-theme="dark"\]\s*\{([^}]+)\}/.exec(styles)?.[1] ?? '';
     const light = /:root\s*\{([^}]+)\}/.exec(styles)?.[1] ?? '';
     const token = (block: string, name: string) =>
       new RegExp('--dsh-' + name + ':\\s*(#[0-9A-Fa-f]{6})\\s*;').exec(block)?.[1];
     const expected = {
-      bg: darkColor, surface: '#171717', panel: '#242424', blue: '#DADADA',
-      'chat-user-top': '#343434', 'chat-user-bottom': '#2A2A2A', 'ink-2': '#B8B8B8',
+      bg: darkColor, surface: '#202020', panel: '#262626', blue: '#CDCDCD',
+      ink: '#CDCDCD', 'ink-2': '#A3A3A3', line: '#353535',
+      'chat-user-top': '#2A2A2A', 'chat-user-bottom': '#2A2A2A',
     };
     for (const [name, value] of Object.entries(expected)) expect(token(dark, name), name).toBe(value);
+    expect(dark).toMatch(/--dsh-chat-user-ink:\s*var\(--dsh-ink\);/);
     expect(token(light, 'shell-bg')).toBe(lightColor);
     expect(token(light, 'bg')).toBe('#F2F2F7');
     expect(token(light, 'blue')).toBe('#0072E3');
   });
 
-  it('首次载入就能选对已保存的配色，不必等待 React', () => {
+  it.each(['light', 'dark'] as const)('首次载入就恢复已保存的 %s 配色与状态栏', (mode) => {
     const html = readFileSync('index.html', 'utf8');
     const bootstrap = html.match(/<script id="dsh-theme-init">([\s\S]*?)<\/script>/)?.[1];
     expect(bootstrap).toBeTruthy();
     expect(html).not.toMatch(/name="apple-mobile-web-app-status-bar-style"/);
     const attrs: Record<string, string> = {};
     const meta = { content: '' };
-    const matchMedia = vi.fn(() => ({ matches: true }));
+    const matchMedia = vi.fn(() => ({ matches: mode === 'light' }));
     runInNewContext(bootstrap!, {
       document: { documentElement: { dataset: attrs }, querySelector: () => meta },
-      localStorage: { getItem: (key: string) => key === THEME_MODE_KEY ? 'light' : null },
+      localStorage: { getItem: (key: string) => key === THEME_MODE_KEY ? mode : null },
       matchMedia,
     });
-    expect(attrs.dshTheme).toBe('light');
-    expect(meta.content).toBe(lightColor);
-    expect(matchMedia).not.toHaveBeenCalled();
+    expect(attrs.dshTheme).toBe(mode);
+    expect(meta.content).toBe(mode === 'dark' ? darkColor : lightColor);
+    if (mode === 'light') expect(matchMedia).not.toHaveBeenCalled();
   });
 });

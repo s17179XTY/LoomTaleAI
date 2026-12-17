@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import SettingsScreen from './SettingsScreen';
 import { db } from '../../core/storage/db';
 import { getActive, listProviders, savePreset, saveProvider, setActive } from '../../core/storage/providerRepo';import { ensureSeedCard, loadCardPackage, saveCardPackage, worldbookOf } from '../../core/storage/cardRepo';
@@ -19,8 +19,6 @@ beforeEach(async () => {
   await db.messages.clear();
   await db.memories.clear();
   useNav.setState({ tab: 'settings', editingCardId: null, toast: null });
-  // jsdom 沒有實作 window.confirm，會直接拋錯；這裡一律當作使用者按了「確定」
-  vi.spyOn(window, 'confirm').mockReturnValue(true);
 });
 
 describe('设置页', () => {
@@ -167,6 +165,9 @@ describe('设置页', () => {
     render(<SettingsScreen />);
     await waitFor(() => expect(screen.getByText('恢复与重置')).toBeTruthy());
     fireEvent.click(screen.getByText('恢复默认设置'));
+    const dialog = await screen.findByRole('alertdialog', { name: '恢复默认设置？' });
+    expect(await db.configs.count()).toBe(1);
+    fireEvent.click(within(dialog).getByRole('button', { name: '恢复设置' }));
 
     await waitFor(async () => expect(await db.configs.count()).toBe(0));
     expect(await db.settings.get('fontScale')).toBeUndefined();
@@ -192,6 +193,8 @@ describe('设置页', () => {
     render(<SettingsScreen />);
     await waitFor(() => expect(screen.getByText('恢复默认卡片')).toBeTruthy());
     fireEvent.click(screen.getByText('恢复默认卡片'));
+    fireEvent.click(within(await screen.findByRole('alertdialog', { name: '恢复默认卡片？' }))
+      .getByRole('button', { name: '恢复卡片' }));
 
     await waitFor(async () => {
       const restored = await loadCardPackage(DEMO_CARD_ID);
@@ -212,6 +215,8 @@ describe('设置页', () => {
     render(<SettingsScreen />);
     await waitFor(() => expect(screen.getByText('清空本机所有数据')).toBeTruthy());
     fireEvent.click(screen.getByText('清空本机所有数据'));
+    fireEvent.click(within(await screen.findByRole('alertdialog', { name: '清空本机所有数据？' }))
+      .getByRole('button', { name: '确认清空' }));
 
     // 清完會重新開一個乾淨的預設庫（reload 之前畫面不能拿著已刪除的連線）
     await waitFor(() => expect(localStorage.getItem('dsh-sync-tokens')).toBeNull());

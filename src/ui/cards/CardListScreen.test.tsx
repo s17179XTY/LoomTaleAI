@@ -203,7 +203,10 @@ describe('Classic 卡片列表', () => {
     fireEvent.click(screen.getByRole('button', { name: '更多操作：晨潮' }));
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     fireEvent.click(screen.getByRole('button', { name: '删除卡片' }));
-    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/晨潮[\s\S]*1 个关联对话/)));
+    const dialog = await screen.findByRole('alertdialog', { name: '删除卡片？' });
+    expect(dialog.textContent).toMatch(/晨潮[\s\S]*1 个关联对话/);
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+    expect(confirm).not.toHaveBeenCalled();
     expect(await db.cards.get(a)).toBeTruthy();
     expect(await db.chats.get('chat_ui')).toBeTruthy();
   });

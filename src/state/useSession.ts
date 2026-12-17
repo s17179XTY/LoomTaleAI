@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { db, newId } from '../core/storage/db';
 import { readRecentPlays, recordRecentPlay } from './useRecentPlay';
 import { CHAT_IMAGE_ASSET_PREFIX, deleteChatMessages, validateChatImages, type ChatImage } from '../core/storage/chatImages';
+import { PARTIAL_REPLY_KEY } from '../core/storage/chatCopies';
 import { sniffImageMime } from '../core/storage/image';
 import type { ConfigRecord, MemoryOrigin, MemoryRecord, MessageRecord, ThinkingLevel } from '../core/storage/types';
 import {
@@ -259,8 +260,6 @@ export async function memoryEnabled(): Promise<boolean> {
  * 做法：把「正在生成的回覆」定期塞進 chat.vars（同一筆 chats 列，寫入很輕），
  * 下次開對話時若發現它還在，就補成一條 incomplete 訊息，內容不會丟。
  */
-const PARTIAL_REPLY_KEY = '__partialReply';
-
 interface PartialReply {
   parentId: string | null;
   raw: string;
@@ -1299,33 +1298,48 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     deleteChat: async (chatId: string) => {
-      if (currentAbort) return;
-      await deleteChatMessages(await db.messages.where('chatId').equals(chatId).toArray());
-      await db.memories.where('chatId').equals(chatId).delete();
-      await db.chats.delete(chatId);
+      if (currentAbort || get().streaming || get().summarizing) return;
+      const target = db;
+      const removed = await target.transaction('rw', [
+        target.chats, target.messages, target.assets, target.memories, target.regexScripts, target.configs,
+      ], async () => {
+        if (!(await target.chats.get(chatId))) return false;
+        await deleteChatMessages(await target.messages.where('chatId').equals(chatId).toArray(), target);
+        await target.memories.where('chatId').equals(chatId).delete();
+        await target.regexScripts.where('chatId').equals(chatId).filter((r) => r.scope === 'chat').delete();
+        await target.configs.where('refId').equals(chatId).filter((c) => c.scope === 'chat').delete();
+        await target.chats.delete(chatId);
+        return true;
+      });
+      if (!removed || target !== db) return;
       const { chatId: current, cardId: cid } = get();
       if (current !== chatId || !cid) return;
-      const rest = (await db.chats.where('cardId').equals(cid).toArray())
+      const rest = (await target.chats.where('cardId').equals(cid).toArray())
         .sort((a, b) => b.updatedAt - a.updatedAt);
+      if (target !== db || get().chatId !== chatId) return;
       if (rest.length > 0) {
         await get().openChat(rest[0].id);
         return;
       }
       const card = await loadCardPackage(cid);
+      if (target !== db || get().chatId !== chatId) return;
       const id = newId('chat_');
-      await db.chats.add({
+      await target.chats.add({
         id, cardId: cid, title: card?.json.name ?? '对话', vars: {}, promptSnapshot: '',
         providerId: null, modelPresetId: null, currentLeafId: null,
         createdAt: Date.now(), updatedAt: Date.now(), archived: 0,
       });
-      await get().openChat(id);
+      if (target === db && get().chatId === chatId) await get().openChat(id);
     },
 
     deleteMessage: async (messageId: string) => {
-      if (currentAbort) return;
+      if (currentAbort || get().streaming || get().summarizing) return;
       const { chatId } = get();
       if (!chatId) return;
-      const all = await db.messages.where('chatId').equals(chatId).toArray();
+      const database = db;
+      const all = await database.messages.where('chatId').equals(chatId).toArray();
+      const target = all.find((m) => m.id === messageId);
+      if (!target || database !== db || get().chatId !== chatId) return;
       const doomed = new Set<string>([messageId]);
       let grew = true;
       while (grew) {
@@ -1337,11 +1351,14 @@ export const useSession = create<SessionState>((set, get) => {
           }
         }
       }
-      const target = all.find((m) => m.id === messageId);
-      await deleteChatMessages(all.filter((m) => doomed.has(m.id)));
-      const newLeaf = target?.parentId ?? null;
-      await db.chats.update(chatId, { currentLeafId: newLeaf, updatedAt: Date.now() });
-      set({ messages: await pathToLeaf(chatId, newLeaf) });
+      const newLeaf = target.parentId;
+      await database.transaction('rw', database.messages, database.assets, database.chats, async () => {
+        await deleteChatMessages(all.filter((m) => doomed.has(m.id)), database);
+        await database.chats.update(chatId, { currentLeafId: newLeaf, updatedAt: Date.now() });
+      });
+      if (database !== db || get().chatId !== chatId) return;
+      const messages = await pathToLeaf(chatId, newLeaf);
+      if (database === db && get().chatId === chatId) set({ messages });
     },
 
     removeMemory: async (id: string) => {
@@ -1353,8 +1370,8 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     /**
-     * 「从这里重开」：把世界线指针移回这一条，并**立刻生成一条新的 AI 回复**。
-     * 以前只移动指针、不生成，使用者还得自己复制一次再送 —— 那不算重开。
+     * 重新生成指定用户消息的回复，保留同一对话中的旧路径。
+     * 独立对话分支用 copyConversation，不经这里发模型请求。
      */
     branchTo: async (messageId: string) => {
       const { chatId, card, messages } = get();

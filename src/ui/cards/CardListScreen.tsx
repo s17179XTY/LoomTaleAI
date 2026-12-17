@@ -5,6 +5,7 @@ import { deleteCard, ensureSeedCard, listCards, loadCardPackage, saveCardPackage
 import { packCard, unpackCard } from '../../core/cards/package';
 import { exportDshPng, importAnyPng, MAX_PNG_CARD_BYTES } from '../../core/cards/stCard';
 import { useNav } from '../../state/useNav';
+import { useClassicDialog } from '../components/ClassicDialog';
 import { useSession } from '../../state/useSession';
 import { useData } from '../../state/useData';
 import { useRecentPlay } from '../../state/useRecentPlay';
@@ -111,6 +112,7 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
   const setTab = useNav((s) => s.setTab);
   const openEditor = useNav((s) => s.openEditor);
   const showToast = useNav((s) => s.showToast);
+  const { choose, confirm, dialog } = useClassicDialog();
   const { visits } = useRecentPlay();
 
   const cards = loaded ?? EMPTY_CARDS;
@@ -249,6 +251,7 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
   };
 
   const onExport = async ({ id, name }: CardRecord, format: 'zip' | 'png') => {
+    const target = db;
     setBusy(true);
     try {
       const pkg = await loadCardPackage(id);
@@ -256,10 +259,13 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
       if (!pkg) throw new Error('找不到这张卡片');
       const filename = cardExportName(name);
       if (format === 'zip') {
-        const includeAssets = pkg.assets.length > 0
-          ? window.confirm('导出「' + name + '」\n\n确定 = 含 ' + pkg.assets.length + ' 张图片\n取消 = 不含图片（推荐，包更小）')
-          : false;
-        downloadBytes(packCard(pkg, { includeAssets }), filename + '.card.zip', 'application/zip');
+        const choice = pkg.assets.length > 0 ? await choose({
+          title: '导出卡片 ZIP',
+          detail: '「' + name + '」含 ' + pkg.assets.length + ' 张图片。不含图片的 ZIP 会更小。',
+          choices: [{ value: 'without', label: '不含图片' }, { value: 'with', label: '包含图片', kind: 'primary' }],
+        }) : 'without';
+        if (choice === null || target !== db) return;
+        downloadBytes(packCard(pkg, { includeAssets: choice === 'with' }), filename + '.card.zip', 'application/zip');
       } else {
         const bytes = await exportDshPng(pkg);
         if (currentDbName() !== library) return;
@@ -290,12 +296,13 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
   };
 
   const onDelete = async ({ id, name }: CardRecord) => {
+    const target = db;
     setBusy(true);
     try {
       const chatCount = await db.chats.where('cardId').equals(id).count();
       if (currentDbName() !== library) return;
       const effects = chatCount > 0 ? '\n' + chatCount + ' 个关联对话也会从对话列表中移除。' : '\n这张卡片没有关联对话。';
-      if (!window.confirm('删除「' + name + '」？' + effects + '\n此操作无法撤销。')) return;
+      if (!await confirm('删除卡片？', '删除「' + name + '」。' + effects + '\n此操作无法撤销。') || target !== db) return;
       await deleteCard(id);
       await refresh();
       showToast('已删除卡片');
@@ -392,6 +399,7 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
             onExport={(format) => void onExport(card, format)} onDelete={() => void onDelete(card)} />
         ))}
       </main>
+      {dialog}
 
       {mode === 'select' && (
         <div className="dsh-tabbar card-library-footer" data-motion="panel">

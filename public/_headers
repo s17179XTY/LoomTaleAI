@@ -1,4 +1,4 @@
-# Cloudflare Pages：静态资源响应头
+# Cloudflare Workers Static Assets：静态资源响应头
 # 只做缓存与最小安全头，不设 CSP（模型接口由用户自定义，CSP 会误伤）
 
 /*

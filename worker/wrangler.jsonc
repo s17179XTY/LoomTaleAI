@@ -3,7 +3,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-10-13",
   "vars": {
-    "ALLOWED_ORIGINS": "https://air-roleplay.pages.dev,http://127.0.0.1:5173,http://localhost:5173"
+    "ALLOWED_ORIGINS": "https://loomtaleai.hahawa.workers.dev,https://air-roleplay.pages.dev,http://127.0.0.1:5173,http://localhost:5173"
   },
   "d1_databases": [
     {

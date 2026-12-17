@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { NO_MODEL_LABEL, useSession, type ContextPreview } from '../../state/useSession';
 import { useSettingFlag } from '../../state/useSetting';
 import { useData } from '../../state/useData';
 import { useNav } from '../../state/useNav';
 import { updateSummaryText } from '../../core/storage/memoryStore';
 import { listMods, setModEnabled } from '../../core/storage/modRepo';
-import type { ModRecord } from '../../core/storage/types';
+import type { MessageRecord, ModRecord } from '../../core/storage/types';
 import { useBlobUrl } from '../cards/useAssetUrl';
 import { resolveCardImages } from '../cards/cardAssets';
 import { db } from '../../core/storage/db';
-import type { ChatRecord } from '../../core/storage/types';
+import { copyConversation } from '../../core/storage/chatCopies';
+import { useClassicDialog } from '../components/ClassicDialog';
 import MessageBubble from './MessageBubble';
 import CardPagePanel from './CardPagePanel';
 import Composer from './Composer';
+import ConversationList from './ConversationList';
 import { useMessageMotion } from './useMessageMotion';
 
 function formatTokens(n: number): string {
@@ -25,10 +27,6 @@ function MenuItem({ label, onClick }: { label: string; onClick: () => void }) {
       {label}
     </button>
   );
-}
-
-function copyText(text: string): void {
-  void navigator.clipboard?.writeText(text).catch(() => undefined);
 }
 
 /** 距底部多少 px 以內算「還貼著底部」。使用者往上滑超過這個距離就停止自動跟隨。 */
@@ -62,8 +60,6 @@ export default function PlayScreen() {
   const removeMemory = useSession((s) => s.removeMemory);
   const openChat = useSession((s) => s.openChat);
   const newChat = useSession((s) => s.newChat);
-  const renameChat = useSession((s) => s.renameChat);
-  const deleteChat = useSession((s) => s.deleteChat);
   const dataVersion = useData((s) => s.version);
   const thinkingLevels = useSession((s) => s.thinkingLevels);
   const thinkingLevel = useSession((s) => s.thinkingLevel);
@@ -84,9 +80,10 @@ export default function PlayScreen() {
   // iOS 長時間聊天黑屏（WebProcess 被回收）：一次只渲染最近 60 條氣泡，往上載入更早的
   const [renderLimit, setRenderLimit] = useState(60);
   const [info, setInfo] = useState<ContextPreview | null>(null);
-  const [chats, setChats] = useState<ChatRecord[]>([]);
-  const [editingChat, setEditingChat] = useState<string | null>(null);
-  const [titleDraft, setTitleDraft] = useState('');
+  const [copying, setCopying] = useState(false);
+  const branching = useRef(false);
+  const chatListScroll = useRef<HTMLDivElement>(null);
+  const { confirm, dialog } = useClassicDialog();
   const [follow, setFollow] = useState(true);
   /** 浮動鈕的方向：往上滾顯示「回到顶部」、往下滾顯示「回到底部」 */
   const [scrollHint, setScrollHint] = useState<'top' | 'bottom' | null>(null);
@@ -96,6 +93,8 @@ export default function PlayScreen() {
   const card = useSession((s) => s.card);
   const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
   const visibleMessages = messages.slice(Math.max(0, messages.length - renderLimit));
+  const userIds = useMemo(() => new Set(messages.filter((msg) => msg.role === 'user').map((msg) => msg.id)), [messages]);
+  const locked = copying || streaming || summarizing;
   const avatarText = cardName ? Array.from(cardName)[0] : 'AI';
   // 卡片自带的头像（聊天气泡旁边）；没有头像就用封面，两样都没有才退回「首字」
   const cardImages = resolveCardImages(card);
@@ -173,25 +172,63 @@ export default function PlayScreen() {
     el.scrollTop = el.scrollHeight;
   }, [messages.length, draft, follow, showPage]);
 
-  const loadChats = useCallback(async () => {
-    if (!cardId) return;
-    const list = await db.chats.where('cardId').equals(cardId).toArray();
-    setChats(list.sort((a, b) => b.updatedAt - a.updatedAt));
-  }, [cardId]);
-
   const openSheet = async (kind: 'chats' | 'memory' | 'mods' | 'context' | 'thinking') => {
-    if (kind === 'chats') await loadChats();
     if (kind === 'mods') setMods(await listMods());
     if (kind === 'context') setInfo(await preview());
     setMenuOpen(false);
     setSheet(kind);
   };
 
-  const commitRename = async (chatId: string) => {
-    const title = titleDraft.trim();
-    setEditingChat(null);
-    if (title) await renameChat(chatId, title);
-    await loadChats();
+  const stillEditing = (target: typeof db, original: string | null) => {
+    const current = useSession.getState();
+    return target === db && current.chatId === original && !current.streaming && !current.summarizing;
+  };
+
+  const branchFrom = async (message: MessageRecord) => {
+    if (locked || branching.current || message.chatId !== chatId) return;
+    const target = db;
+    branching.current = true;
+    setCopying(true);
+    try {
+      const copy = await copyConversation(message.chatId, message.id, target);
+      if (!stillEditing(target, message.chatId)) return;
+      await openChat(copy.id);
+      if (useSession.getState().chatId === copy.id) {
+        setPageOpen(false);
+        setFollow(true);
+        showToast('已建立分支，原对话不变');
+      }
+    } catch (error) {
+      if (target === db) showToast('建立分支失败：' + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      branching.current = false;
+      setCopying(false);
+    }
+  };
+
+  const removeMessage = async (message: MessageRecord) => {
+    const target = db;
+    if (locked || message.chatId !== chatId || !await confirm('删除消息？', '这条消息及其后续消息会从本对话删除，无法撤销。')) return;
+    if (!stillEditing(target, message.chatId)) return;
+    try { await deleteMessage(message.id); }
+    catch { showToast('无法删除消息，请重试'); }
+  };
+
+  const confirmRemoveMemory = async (id: string) => {
+    const target = db;
+    if (locked || !await confirm('删除摘要？', '这条摘要将不再送给模型，原有聊天消息不受影响。')) return;
+    if (!stillEditing(target, chatId)) return;
+    try { await removeMemory(id); }
+    catch { showToast('无法删除摘要，请重试'); }
+  };
+
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制文字');
+    } catch {
+      showToast('无法访问剪贴板，请选取文字后复制');
+    }
   };
 
   /** 本地已經有一則訊息在生成時，先顯示「等待吐字」而不是一片空白 */
@@ -221,7 +258,7 @@ export default function PlayScreen() {
               type="button"
               data-testid="play-new-chat"
               aria-label="新对话"
-              disabled={streaming || summarizing}
+              disabled={locked}
               onClick={() => { setPageOpen(false); setMenuOpen(false); void newChat(); }}
               className="flex h-9 w-9 items-center justify-center rounded-full text-slate-500 active:bg-black/5 disabled:opacity-40"
             >
@@ -307,10 +344,13 @@ export default function PlayScreen() {
                     showOptions={m.id === lastId && !draft && !streaming}
                     onOption={(t) => void send(t)}
                     actions={{
-                      onCopy: () => { copyText(m.raw); showToast('已复制'); },
-                      onRegenerate: m.role === 'assistant' ? () => void regenerate() : undefined,
-                      onBranch: () => void branchTo(m.id),
-                      onDelete: () => void deleteMessage(m.id),
+                      locked,
+                      onCopy: m.raw ? () => void copyText(m.raw) : undefined,
+                      onRegenerate: m.role === 'assistant' && m.parentId && userIds.has(m.parentId)
+                        ? () => void branchTo(m.parentId!)
+                        : m.role === 'user' && m.id === lastId ? () => void regenerate() : undefined,
+                      onBranch: () => void branchFrom(m),
+                      onDelete: () => void removeMessage(m),
                     }}
                   />
                 ))}
@@ -384,7 +424,7 @@ export default function PlayScreen() {
       <Composer
         key={chatId ?? 'default'}
         draftKey={chatId ?? 'default'}
-        disabled={!ready}
+        disabled={!ready || copying}
         streaming={streaming}
         summarizing={summarizing}
         contextPercent={info && info.budget > 0 && info.totalTokens > 0
@@ -401,7 +441,8 @@ export default function PlayScreen() {
 
       {sheet && (
         <div data-motion="backdrop" className="absolute inset-0 z-20 flex flex-col justify-end bg-black/35" onClick={() => setSheet(null)}>
-          <div data-motion="panel" className="dsh-sheet max-h-[70%] overflow-y-auto p-4" onClick={(e) => e.stopPropagation()}>
+          <div ref={sheet === 'chats' ? chatListScroll : undefined} data-motion="panel"
+            className="dsh-sheet max-h-[70%] overflow-y-auto p-4" onClick={(e) => e.stopPropagation()}>
             <div className="mb-3 flex items-center justify-between">
               <div className="text-[15px] font-semibold text-slate-800">
                 {sheet === 'chats' ? '对话列表'
@@ -448,85 +489,10 @@ export default function PlayScreen() {
               </>
             )}
 
-            {sheet === 'chats' && (
-              <>
-                <button
-                  type="button"
-                  className="dsh-btn mb-2 w-full py-2.5 text-[13px]"
-                  disabled={streaming || summarizing}
-                  onClick={() => { void newChat(); setSheet(null); }}
-                >
-                  新建对话
-                </button>
-                {chats.map((c) => (
-                  <div key={c.id} className="dsh-card mb-2 px-3.5 py-2.5">
-                    {editingChat === c.id ? (
-                      <div className="flex items-center gap-2">
-                        <input
-                          autoFocus
-                          value={titleDraft}
-                          onChange={(e) => setTitleDraft(e.target.value)}
-                          onKeyDown={(e) => { if (e.key === 'Enter') void commitRename(c.id); }}
-                          className="dsh-input flex-1 px-3 py-2 text-[13px] outline-none"
-                        />
-                        <button type="button" className="dsh-btn px-3.5 py-2 text-[12px]" onClick={() => void commitRename(c.id)}>
-                          保存
-                        </button>
-                      </div>
-                    ) : (
-                      /* 右侧图标按钮（参考图：铅笔＝改名、⋮＝删除），不再占一整行 */
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          className="min-w-0 flex-1 text-left"
-                          disabled={streaming || summarizing}
-                          onClick={() => { void openChat(c.id); setSheet(null); }}
-                        >
-                          <div className="flex items-center gap-2">
-                            {c.id === useSession.getState().chatId && (
-                              <span className="dsh-chip dsh-chip-active px-2 py-1 text-[10px]">当前</span>
-                            )}
-                            <span className="truncate text-[13px] text-slate-700">{c.title}</span>
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-slate-400">
-                            {new Date(c.updatedAt).toLocaleString('zh-CN')}
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`改名 ${c.title}`}
-                          className="shrink-0 rounded-full p-2 text-slate-400 active:bg-black/5"
-                          onClick={() => { setEditingChat(c.id); setTitleDraft(c.title); }}
-                        >
-                          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-                            <path d="M3 13h2.2l7-7-2.2-2.2-7 7V13z" fill="none" stroke="currentColor" strokeWidth="1.3" />
-                            <path d="M10.6 4.6l1.6-1.6 2.2 2.2-1.6 1.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
-                          </svg>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`删除 ${c.title}`}
-                          disabled={streaming || summarizing}
-                          className="shrink-0 rounded-full p-2 text-slate-400 active:bg-black/5"
-                          onClick={async () => {
-                            await deleteChat(c.id);
-                            await loadChats();
-                          }}
-                        >
-                          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-                            <circle cx="8" cy="3.5" r="1.3" fill="currentColor" />
-                            <circle cx="8" cy="8" r="1.3" fill="currentColor" />
-                            <circle cx="8" cy="12.5" r="1.3" fill="currentColor" />
-                          </svg>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-                {chats.length === 0 && (
-                  <div className="py-6 text-center text-[13px] text-slate-400">还没有对话</div>
-                )}
-              </>
+            {sheet === 'chats' && cardId && (
+              <ConversationList key={db.name + ':' + cardId} cardId={cardId} activeId={chatId}
+                scrollRef={chatListScroll} locked={locked}
+                onOpened={() => { setSheet(null); setPageOpen(false); setFollow(true); }} />
             )}
 
             {sheet === 'mods' && (
@@ -649,7 +615,7 @@ export default function PlayScreen() {
                         >
                           编辑
                         </button>
-                        <button type="button" className="text-red-400" onClick={() => void removeMemory(m.id)}>删除</button>
+                        <button type="button" disabled={locked} className="text-red-400" onClick={() => void confirmRemoveMemory(m.id)}>删除</button>
                       </span>
                     </div>
                     {editingSummary === m.id ? (
@@ -691,6 +657,7 @@ export default function PlayScreen() {
           </div>
         </div>
       )}
+      {dialog}
     </div>
   );
 }

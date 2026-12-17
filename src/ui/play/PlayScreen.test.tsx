@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { act, render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react';
 import PlayScreen from './PlayScreen';
 import { db } from '../../core/storage/db';
 import { createMockAdapter, mockReplyFor } from '../../test/mockAdapter';
@@ -259,16 +259,98 @@ describe('游玩页', () => {
     await waitFor(() => expect(box.value).toBe('打到一半的话'));
   });
 
-  it('对话列表用右侧图标按钮：改名与删除都不再占一行', async () => {
+  async function openChatList() {
+    fireEvent.click(screen.getByTestId('play-menu'));
+    fireEvent.click(await screen.findByRole('button', { name: '对话' }));
+    await screen.findByText('对话列表');
+  }
+
+  it('对话的三点只打开操作选单，取消不会删除，确认才删除', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
-    // 入口收进菜单里了，先进菜单再点「对话」
-    fireEvent.click(screen.getByTestId('play-menu'));
-    await waitFor(() => expect(screen.getByTestId('play-menu-panel')).toBeTruthy());
-    fireEvent.click(screen.getByText('对话'));
-    await waitFor(() => expect(screen.getByText('对话列表')).toBeTruthy());
-    await waitFor(() => expect(screen.getAllByLabelText(/^改名/).length).toBeGreaterThan(0));
-    expect(screen.getAllByLabelText(/^删除/).length).toBeGreaterThan(0);
+    const id = useSession.getState().chatId!;
+    const title = (await db.chats.get(id))!.title;
+    await openChatList();
+    const open = screen.getByRole('button', { name: '更多操作：' + title });
+    expect(screen.queryByRole('button', { name: '删除对话' })).toBeNull();
+    fireEvent.click(open);
+    expect(open.getAttribute('aria-expanded')).toBe('true');
+    expect(await db.chats.get(id)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '复制对话' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '导出对话' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '导入对话' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '删除对话' }));
+    const dialog = await screen.findByRole('alertdialog', { name: '删除对话？' });
+    expect(dialog.textContent).toContain(title);
+    expect(await db.chats.get(id)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(await db.chats.get(id)).toBeTruthy();
+    if (open.getAttribute('aria-expanded') === 'false') fireEvent.click(open);
+    fireEvent.click(screen.getByRole('button', { name: '删除对话' }));
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: '确认删除' }));
+    await waitFor(async () => expect(await db.chats.get(id)).toBeUndefined());
+  });
+
+  it('复制打开一份新对话，键盘排序可在重开列表后保留', async () => {
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    const id = useSession.getState().chatId!;
+    const title = (await db.chats.get(id))!.title;
+    await openChatList();
+    fireEvent.click(screen.getByRole('button', { name: '更多操作：' + title }));
+    fireEvent.click(screen.getByRole('button', { name: '复制对话' }));
+    await waitFor(() => expect(useSession.getState().chatId).not.toBe(id));
+    await waitFor(() => expect(screen.queryByText('对话列表')).toBeNull());
+    expect((await db.chats.get(useSession.getState().chatId!))?.title).toBe(title + ' · 副本');
+    await openChatList();
+    const rows = () => Array.from(document.querySelectorAll<HTMLElement>('[data-chat-drag-row]'));
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    const move = rows()[0].querySelector('button')!;
+    const prior = rows().map((node) => node.dataset.chatDragRow);
+    fireEvent.keyDown(move, { key: 'ArrowDown', altKey: true });
+    expect(rows().map((node) => node.dataset.chatDragRow)).toEqual([...prior].reverse());
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+    await openChatList();
+    await waitFor(() => expect(rows().map((node) => node.dataset.chatDragRow)).toEqual([...prior].reverse()));
+  });
+
+  it('储存的两种角色消息下只有图标；从用户消息建立独立分支，不发模型、不碰原对话', async () => {
+    const model = createMockAdapter('不应自动发出');
+    const requests = vi.spyOn(model, 'streamChat');
+    setAdapter(model);
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    const original = useSession.getState().chatId!;
+    await db.messages.bulkAdd([
+      { id: 'm_branch_u', chatId: original, parentId: null, role: 'user', raw: '起点', status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: 1 },
+      { id: 'm_branch_a', chatId: original, parentId: 'm_branch_u', role: 'assistant', raw: '原有续写', status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: 2 },
+    ]);
+    await db.chats.update(original, { currentLeafId: 'm_branch_a' });
+    await act(() => useSession.getState().openChat(original));
+    const groups = await screen.findAllByRole('group', { name: '消息操作' });
+    expect(groups).toHaveLength(2);
+    expect(within(groups[1]).getByRole('button', { name: '重新生成回复' })).toBeTruthy();
+    for (const group of groups) {
+      expect(within(group).getByRole('button', { name: '分支' })).toBeTruthy();
+      for (const button of within(group).getAllByRole('button')) {
+        expect(button.querySelector('svg')).toBeTruthy();
+        expect(button.textContent).toBe('');
+      }
+    }
+    fireEvent.click(within(groups[0]).getByRole('button', { name: '分支' }));
+    await waitFor(() => expect(useSession.getState().chatId).not.toBe(original));
+    expect(useSession.getState().messages.map((m) => m.raw)).toEqual(['起点']);
+    expect((await db.chats.get(original))!.currentLeafId).toBe('m_branch_a');
+    expect(requests).not.toHaveBeenCalled();
+    const actions = screen.getByRole('group', { name: '消息操作' });
+    expect(within(actions).getByRole('button', { name: '重新生成回复' })).toBeTruthy();
+    const remove = within(actions).getByRole('button', { name: '删除消息' }) as HTMLButtonElement;
+    await waitFor(() => expect(remove.disabled).toBe(false));
+    fireEvent.click(remove);
+    const dialog = await screen.findByRole('alertdialog', { name: '删除消息？' });
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
+    expect(useSession.getState().messages).toHaveLength(1);
   });
 
   it('生成期间输入框与发送键一起锁住，只留「停止」', async () => {
