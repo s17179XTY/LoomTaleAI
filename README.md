@@ -66,7 +66,7 @@ PNG 卡同时携带酒馆标准资料和织境AI 的完整卡包；导回本应�
 
 ## 生产环境
 
-Classic 正式前端使用 Cloudflare Workers 的 **Static Assets**（Worker `loomtaleai`，配置为 [wrangler.jsonc](wrangler.jsonc)），不再发布到 Pages。GitHub push 或 CI 成功不会自动发布。授权发布时，从已确认的 Classic 提交构建，不夹带工作树里其他改动：
+Classic 正式前端使用 Cloudflare Workers 的 **Static Assets**（Worker `loomtaleai`，配置为 [wrangler.jsonc](wrangler.jsonc)）。旧 Pages 网址是独立的兼容入口，获授权时用 Direct Upload 更新。GitHub push 或 CI 成功不会自动发布这两个站点。授权发布时，从已确认的 Classic 提交构建，不夹带工作树里其他改动：
 
 ```powershell
 $env:VITE_SYNC_API = 'https://dsh-sync-api.hahawa.workers.dev'
@@ -78,6 +78,8 @@ npx.cmd --yes wrangler@4.173.1 deploy --config wrangler.jsonc
 
 **当前生产前端（2026-12-18）：**[Classic `fb2c348`](https://github.com/s17179XTY/LoomTaleAI/commit/fb2c348524bf488ab8ec511a332bfaaff6dabff9) 已推送并部署到正式 Worker，版本 `46ac92b5-afb6-4057-b9cb-1f45ab4603d6`。包含对话分支、复制、单一备份匯入／匯出、长按排序、应用内删除确认以及深色方案 B。独立发布树通过 630 项测试、生产构建和 390×844 Chrome 模拟验收。本次只发布前端；同步 Worker 未重新部署。
 
-**之前的迁移：**2026-12-14 从 Classic `a5cefe4` 切到 Workers，前端版本 `ef663ed6-d138-4665-970d-4ba2268e1954`；同步 Worker `d2669bdb-5874-4567-bf4f-1a045589225e` 只新增了现有正式入口的 CORS 来源。2026-12-01 的旧 Pages 发布暂保留供资料迁移，不是正式入口。本地未提交的其他改动、参考图和样稿没有发布；回退用 Git 和已有 Cloudflare 版本，不另做回滚脚本。
+**旧 Pages 兼容更新（2026-12-18）：**[air-roleplay.pages.dev](https://air-roleplay.pages.dev/) 已更新至同一提交 `fb2c348` 的建置，部署 `837b4d18-6f10-44ec-806e-1f241097900c`。旧网址与本机存档隔离方式不变，未改同步后端。
+
+**之前的迁移：**2026-12-14 从 Classic `a5cefe4` 切到 Workers，前端版本 `ef663ed6-d138-4665-970d-4ba2268e1954`；同步 Worker `d2669bdb-5874-4567-bf4f-1a045589225e` 只新增了现有正式入口的 CORS 来源。本地未提交的其他改动、参考图和样稿没有发布；回退用 Git 和已有 Cloudflare 版本，不另做回滚脚本。
 
 历史设计和规格可在 `docs/superpowers/` 与 Git 历史中查阅；它们不代表新章已上线，也不覆盖 [AGENTS.md](AGENTS.md) 的现行规则。
