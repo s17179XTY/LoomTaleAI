@@ -55,7 +55,8 @@
 4. **以 Git 管理变更和回退。** 纯文档改动检查相对链接、`git diff --check` 和边界表述，不把它称为运行时验收。中文提交说明原因，只暂存本任务内容。以差异和提交 SHA 追溯；需要撤销已提交的改动时，核对工作树和影响后按授权使用 `git revert`。除非用户明确要求，不另做回滚脚本；也不为回退覆盖已有未提交改动。提交、推送、线上写入和部署按用户授权分别进行。
 5. GitHub CI 只测试和构建，不等于上线。Classic 正式入口为 [loomtaleai.hahawa.workers.dev](https://loomtaleai.hahawa.workers.dev/)：前端用根目录 [wrangler.jsonc](wrangler.jsonc) 部署 Workers Static Assets，带 `VITE_SYNC_API=https://dsh-sync-api.hahawa.workers.dev` 构建。用已确认的提交和本次授权的配置构建，不夹带其他未提交改动。同步 API 仍用 [worker/wrangler.jsonc](worker/wrangler.jsonc) 单独部署；只改前端不重发同步 API。两端都改时先验证 API，再发布前端。发布后核对应用提交、Cloudflare 版本、线上静态资源及 CORS；不打印凭据。
 6. 换域名不会迁移浏览器的 IndexedDB、登录状态或已安装 PWA。旧 Pages 地址 `air-roleplay.pages.dev` 仅保留供用户取回本机资料，不强制跳转或删除。同步 Worker 只放行明确的新正式来源，不扩大为 `*.workers.dev`；迁移期间保留旧来源。发布时不改变同步存储绑定、账号或加密格式。见 README 的迁移步骤。
-7. 可追溯发布记录：2026-12-14 从 Classic `a5cefe4` 构建，前端 Workers 版本 `ef663ed6-d138-4665-970d-4ba2268e1954`，同步 Worker 版本 `d2669bdb-5874-4567-bf4f-1a045589225e` 只更新 CORS 配置。本次 74 个测试文件、623 个用例和生产构建通过。2026-12-01 `a5cefe4` 的 Pages 发布是历史基线；当时本地 Worker 以合成资料验证了 9 MiB 加密上传、取回和解密。不要用历史验收代替新改动的验证，也不要据此宣称已测试真实账号或 iPhone 真机。
+7. 当前正式前端：2026-12-18 部署 Classic `fb2c348`，Worker 版本 `46ac92b5-afb6-4057-b9cb-1f45ab4603d6`，通过 75 个测试文件、630 个用例、生产构建与 390×844 Chrome 模拟验收。这次没有重发同步 Worker；其现行版本仍为 `d2669bdb-5874-4567-bf4f-1a045589225e`。
+8. 历史基线：2026-12-14 从 Classic `a5cefe4` 迁到 Workers（前端版本 `ef663ed6-d138-4665-970d-4ba2268e1954`）；2026-12-01 的 Pages 发布以合成资料验证了 9 MiB 加密上传、取回和解密。不要用历史验收代替新改动的验证，也不要据此宣称已测试真实账号或 iPhone 真机。
 
 ## 6. 本地主仓库迁移
 

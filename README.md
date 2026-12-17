@@ -76,6 +76,8 @@ npx.cmd --yes wrangler@4.173.1 deploy --config wrangler.jsonc
 
 同步 API 继续由独立的 `dsh-sync-api` Worker 提供，用 [worker/wrangler.jsonc](worker/wrangler.jsonc) 管理，沿用现有账号、D1 和加密素材。两端都改且获授权时，先验证 API 的来源放行，再发布前端。发布后核对 Worker 版本、应用提交、线上资源以及新站发出的同步请求。
 
-**可追溯的生产发布：**2026-12-14 从 Classic `a5cefe4` 构建并切到 Workers；前端版本 `ef663ed6-d138-4665-970d-4ba2268e1954`。同步 Worker `d2669bdb-5874-4567-bf4f-1a045589225e` 只新增新站的 CORS 来源，代码和存储绑定保持不变。本次 623 项测试及生产构建通过。2026-12-01 的旧 Pages 发布暂保留供资料迁移，不是正式入口。本地未提交的其他改动、参考图和样稿没有发布；回退用 Git 和已有 Cloudflare 版本，不另做回滚脚本。
+**当前生产前端（2026-12-18）：**[Classic `fb2c348`](https://github.com/s17179XTY/LoomTaleAI/commit/fb2c348524bf488ab8ec511a332bfaaff6dabff9) 已推送并部署到正式 Worker，版本 `46ac92b5-afb6-4057-b9cb-1f45ab4603d6`。包含对话分支、复制、单一备份匯入／匯出、长按排序、应用内删除确认以及深色方案 B。独立发布树通过 630 项测试、生产构建和 390×844 Chrome 模拟验收。本次只发布前端；同步 Worker 未重新部署。
+
+**之前的迁移：**2026-12-14 从 Classic `a5cefe4` 切到 Workers，前端版本 `ef663ed6-d138-4665-970d-4ba2268e1954`；同步 Worker `d2669bdb-5874-4567-bf4f-1a045589225e` 只新增了现有正式入口的 CORS 来源。2026-12-01 的旧 Pages 发布暂保留供资料迁移，不是正式入口。本地未提交的其他改动、参考图和样稿没有发布；回退用 Git 和已有 Cloudflare 版本，不另做回滚脚本。
 
 历史设计和规格可在 `docs/superpowers/` 与 Git 历史中查阅；它们不代表新章已上线，也不覆盖 [AGENTS.md](AGENTS.md) 的现行规则。
