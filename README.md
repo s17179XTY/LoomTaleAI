@@ -78,9 +78,9 @@ npx.cmd --yes wrangler@4.173.1 deploy --config wrangler.jsonc
 
 同步 API 继续由独立的 `dsh-sync-api` Worker 提供，用 [worker/wrangler.jsonc](worker/wrangler.jsonc) 管理，沿用现有账号、D1 和加密素材。两端都改且获授权时，先验证 API 的来源放行，再发布前端。发布后核对 Worker 版本、应用提交、线上资源以及新站发出的同步请求。
 
-**当前生产前端（2026-12-18）：**[Classic `fb2c348`](https://github.com/s17179XTY/LoomTaleAI/commit/fb2c348524bf488ab8ec511a332bfaaff6dabff9) 已推送并部署到正式 Worker，版本 `46ac92b5-afb6-4057-b9cb-1f45ab4603d6`。包含对话分支、复制、单一备份匯入／匯出、长按排序、应用内删除确认以及深色方案 B。独立发布树通过 630 项测试、生产构建和 390×844 Chrome 模拟验收。本次只发布前端；同步 Worker 未重新部署。
+**当前生产前端：** [Classic `43f8f4b`](https://github.com/s17179XTY/LoomTaleAI/commit/43f8f4b25c224ae8ee7e715aa8cd74edc488f914)，Worker 版本 `2056f2a0-39dc-4388-b9f4-b22f95616434`。恢复按所选轮次重新生成、讯息与对话菜单开合过渡，以及仅随真实滚动显示的回顶／回底浮钮。通过 631 项测试、生产构建与 390×844 Chrome 模拟验收；同步后端未改。
 
-**旧 Pages 兼容更新（2026-12-18）：**[air-roleplay.pages.dev](https://air-roleplay.pages.dev/) 已更新至同一提交 `fb2c348` 的建置，部署 `837b4d18-6f10-44ec-806e-1f241097900c`。旧网址与本机存档隔离方式不变，未改同步后端。
+**旧 Pages 兼容入口：** [air-roleplay.pages.dev](https://air-roleplay.pages.dev/) 使用同一份 `43f8f4b` 建置（[部署 `1aa99940`](https://1aa99940.air-roleplay.pages.dev/)）。旧网址不跳转，浏览器本地存档隔离方式不变。
 
 **之前的迁移：**2026-12-14 从 Classic `a5cefe4` 切到 Workers，前端版本 `ef663ed6-d138-4665-970d-4ba2268e1954`；同步 Worker `d2669bdb-5874-4567-bf4f-1a045589225e` 只新增了现有正式入口的 CORS 来源。本地未提交的其他改动、参考图和样稿没有发布；回退用 Git 和已有 Cloudflare 版本，不另做回滚脚本。
 
