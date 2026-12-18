@@ -193,7 +193,7 @@ describe('游玩页', () => {
     expect(screen.getByTestId('play-menu-panel').textContent).toContain('记忆');
   });
 
-  it('滚动浮钮：往下滚显示「回到底部」、往上滚换成「回到顶部」，到顶/到底淡出', async () => {
+  it('滚动浮钮只跟随用户实际滚动；静止、程序滚动和上下边缘都隐藏', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));
     const box = screen.getByPlaceholderText(/开始你的第一次 AI 聊天吧|可先写草稿，配置模型后发送/);
@@ -207,29 +207,41 @@ describe('游玩页', () => {
     Object.defineProperty(el, 'scrollHeight', { value: 2000, configurable: true });
     Object.defineProperty(el, 'clientHeight', { value: 400, configurable: true });
 
-    // 一开始在最上面：不显示
-    el.scrollTop = 0;
-    fireEvent.scroll(el);
-    expect(screen.queryByTestId('scroll-to-bottom')).toBeNull();
-    expect(screen.queryByTestId('scroll-to-top')).toBeNull();
+    const move = (top: number, wheelDelta?: number) => {
+      if (wheelDelta !== undefined) fireEvent.wheel(el, { deltaY: wheelDelta });
+      el.scrollTop = top;
+      fireEvent.scroll(el);
+    };
+    const expectHidden = () => {
+      expect(screen.queryByTestId('scroll-to-bottom')).toBeNull();
+      expect(screen.queryByTestId('scroll-to-top')).toBeNull();
+      expect(screen.getByTestId('scroll-button').tabIndex).toBe(-1);
+    };
 
-    // 往下滚（0 → 500）：显示「回到底部」
-    el.scrollTop = 500;
-    fireEvent.scroll(el);
+    // 路径切换、布局变化和自动跟随也可能触发 scroll，但不能让按钮出现。
+    move(0);
+    move(250);
+    expectHidden();
+
+    move(500, 250);
     await waitFor(() => expect(screen.getByTestId('scroll-to-bottom')).toBeTruthy());
-    // 图标按钮里没有文字（使用者要求：不要弄成文字）
     expect(screen.getByTestId('scroll-to-bottom').textContent).toBe('');
 
-    // 往上滚（500 → 100）：换成「回到顶部」
-    el.scrollTop = 100;
-    fireEvent.scroll(el);
+    move(100, -400);
     await waitFor(() => expect(screen.getByTestId('scroll-to-top')).toBeTruthy());
     expect(screen.queryByTestId('scroll-to-bottom')).toBeNull();
+    await waitFor(expectHidden, { timeout: 1700 });
 
-    // 回到最底部：淡出
-    el.scrollTop = 1600;
-    fireEvent.scroll(el);
-    await waitFor(() => expect(screen.queryByTestId('scroll-to-top')).toBeNull());
+    move(1600, 1500);
+    expectHidden();
+    move(1632, 80); // iOS 橡皮筋：位置可能越过真实边缘。
+    expectHidden();
+    move(1300, -300);
+    expect(screen.getByTestId('scroll-to-top')).toBeTruthy();
+    move(0, -1300);
+    expectHidden();
+    move(-20, -80);
+    expectHidden();
   });
 
   it('右上角 + 按钮新开一个对话', async () => {
@@ -279,6 +291,13 @@ describe('游玩页', () => {
     expect(screen.getByRole('button', { name: '复制对话' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '导出对话' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '导入对话' })).toBeTruthy();
+    const panel = screen.getByRole('group', { name: '对话操作' });
+    fireEvent.click(open);
+    expect(open.getAttribute('aria-expanded')).toBe('false');
+    expect(panel.isConnected).toBe(true); // 收起也保留节点，让退出过渡能播完。
+    expect(panel.getAttribute('aria-hidden')).toBe('true');
+    expect(screen.queryByRole('button', { name: '删除对话' })).toBeNull();
+    fireEvent.click(open);
     fireEvent.click(screen.getByRole('button', { name: '删除对话' }));
     const dialog = await screen.findByRole('alertdialog', { name: '删除对话？' });
     expect(dialog.textContent).toContain(title);
@@ -315,7 +334,7 @@ describe('游玩页', () => {
     await waitFor(() => expect(rows().map((node) => node.dataset.chatDragRow)).toEqual([...prior].reverse()));
   });
 
-  it('储存的两种角色消息下只有图标；从用户消息建立独立分支，不发模型、不碰原对话', async () => {
+  it('点击消息才展开该条的图标；独立分支不发模型、不碰原对话', async () => {
     const model = createMockAdapter('不应自动发出');
     const requests = vi.spyOn(model, 'streamChat');
     setAdapter(model);
@@ -328,29 +347,71 @@ describe('游玩页', () => {
     ]);
     await db.chats.update(original, { currentLeafId: 'm_branch_a' });
     await act(() => useSession.getState().openChat(original));
-    const groups = await screen.findAllByRole('group', { name: '消息操作' });
-    expect(groups).toHaveLength(2);
-    expect(within(groups[1]).getByRole('button', { name: '重新生成回复' })).toBeTruthy();
-    for (const group of groups) {
+    expect(screen.queryByRole('group', { name: '消息操作' })).toBeNull();
+    const checkIcons = () => {
+      const group = screen.getByRole('group', { name: '消息操作' });
       expect(within(group).getByRole('button', { name: '分支' })).toBeTruthy();
+      expect(within(group).getByRole('button', { name: '在此重新生成' })).toBeTruthy();
       for (const button of within(group).getAllByRole('button')) {
         expect(button.querySelector('svg')).toBeTruthy();
         expect(button.textContent).toBe('');
       }
-    }
-    fireEvent.click(within(groups[0]).getByRole('button', { name: '分支' }));
+      return group;
+    };
+    fireEvent.click(screen.getByText('原有续写'));
+    const assistantGroup = checkIcons();
+    fireEvent.click(screen.getByText('原有续写'));
+    expect(assistantGroup.isConnected).toBe(true);
+    expect(assistantGroup.getAttribute('aria-hidden')).toBe('true');
+    expect(screen.queryByRole('button', { name: '分支' })).toBeNull();
+    fireEvent.click(screen.getByText('原有续写'));
+    fireEvent.click(screen.getByText('起点'));
+    expect(assistantGroup.getAttribute('aria-hidden')).toBe('true');
+    fireEvent.click(within(checkIcons()).getByRole('button', { name: '分支' }));
     await waitFor(() => expect(useSession.getState().chatId).not.toBe(original));
     expect(useSession.getState().messages.map((m) => m.raw)).toEqual(['起点']);
     expect((await db.chats.get(original))!.currentLeafId).toBe('m_branch_a');
     expect(requests).not.toHaveBeenCalled();
-    const actions = screen.getByRole('group', { name: '消息操作' });
-    expect(within(actions).getByRole('button', { name: '重新生成回复' })).toBeTruthy();
+    expect(screen.queryByRole('group', { name: '消息操作' })).toBeNull();
+    fireEvent.click(screen.getByText('起点'));
+    const actions = checkIcons();
     const remove = within(actions).getByRole('button', { name: '删除消息' }) as HTMLButtonElement;
     await waitFor(() => expect(remove.disabled).toBe(false));
     fireEvent.click(remove);
     const dialog = await screen.findByRole('alertdialog', { name: '删除消息？' });
     fireEvent.click(within(dialog).getByRole('button', { name: '取消' }));
     expect(useSession.getState().messages).toHaveLength(1);
+  });
+
+  it('在较早的用户消息重新生成：请求用该轮，不重复写用户消息，也不删除原后续', async () => {
+    const model = createMockAdapter('这个旧位置的新回复', { chunkSize: 100, delayMs: 0 });
+    const requests = vi.spyOn(model, 'streamChat');
+    setAdapter(model);
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    const chatId = useSession.getState().chatId!;
+    const records = [
+      ['m_retry_first', null, 'user', '先看站牌'],
+      ['m_retry_old', 'm_retry_first', 'assistant', '原来的第一轮回复'],
+      ['m_retry_later', 'm_retry_old', 'user', '后来才走到月台'],
+      ['m_retry_end', 'm_retry_later', 'assistant', '原来的后续回复'],
+    ] as const;
+    await db.messages.bulkAdd(records.map(([id, parentId, role, raw], i) => ({
+      id, chatId, parentId, role, raw, status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: i + 1,
+    })));
+    await db.chats.update(chatId, { currentLeafId: 'm_retry_end' });
+    await act(() => useSession.getState().openChat(chatId));
+    fireEvent.click(screen.getByText('先看站牌'));
+    fireEvent.click(screen.getByRole('button', { name: '在此重新生成' }));
+    await waitFor(() => expect(useSession.getState().messages.at(-1)?.raw).toBe('这个旧位置的新回复'));
+    expect(useSession.getState().chatId).toBe(chatId);
+    expect(useSession.getState().messages.at(-1)?.parentId).toBe('m_retry_first');
+    expect(requests).toHaveBeenCalledTimes(1);
+    expect(requests.mock.calls[0][1].messages.filter((message) => message.role === 'user')
+      .map((message) => message.content)).toEqual(['先看站牌']);
+    for (const [id, , , raw] of records) expect((await db.messages.get(id))?.raw).toBe(raw);
+    expect((await db.messages.where('chatId').equals(chatId).toArray()).filter((m) => m.role === 'user')).toHaveLength(2);
+    expect(await db.chats.count()).toBe(1);
   });
 
   it('生成期间输入框与发送键一起锁住，只留「停止」', async () => {

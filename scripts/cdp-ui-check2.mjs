@@ -258,15 +258,18 @@ await shot('u2-mod');
 await clickText('关闭');
 await sleep(300);
 
-// 5) 單顆浮動鈕：往下滚 → 回到底部（向下三角）；往上滚 → 回到顶部（向上三角，向左旋转回来）
-await evaluate(`(() => {
+// 5) 用真实滚轮事件检查方向；单独设置 scrollTop 不会唤出浮钮。
+const scrollBox = await evaluate(`(() => {
   const el = document.querySelector('[data-testid="message-scroll"]');
-  el.scrollTop = 0;
-  el.dispatchEvent(new Event('scroll', { bubbles: true }));
-  el.scrollTop = Math.min(600, el.scrollHeight - el.clientHeight);
-  el.dispatchEvent(new Event('scroll', { bubbles: true }));
-  return el.scrollTop;
+  const box = el.getBoundingClientRect();
+  const span = el.scrollHeight - el.clientHeight;
+  el.scrollTop = Math.floor(span / 4);
+  return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2),
+    delta: Math.floor(Math.min(600, span / 4)) };
 })()`);
+await sleep(90);
+report.silentProgramScroll = await evaluate(`!document.querySelector('[data-testid^="scroll-to-"]')`);
+await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: scrollBox.x, y: scrollBox.y, deltaX: 0, deltaY: scrollBox.delta });
 await sleep(400);
 report.scrollDown = await evaluate(`(() => {
   const bottom = document.querySelector('[data-testid="scroll-to-bottom"]');
@@ -282,12 +285,7 @@ report.scrollDown = await evaluate(`(() => {
 })()`);
 await shot('u2-scroll-bottom');
 
-await evaluate(`(() => {
-  const el = document.querySelector('[data-testid="message-scroll"]');
-  el.scrollTop = Math.max(0, el.scrollTop - 300);
-  el.dispatchEvent(new Event('scroll', { bubbles: true }));
-  return el.scrollTop;
-})()`);
+await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: scrollBox.x, y: scrollBox.y, deltaX: 0, deltaY: -scrollBox.delta });
 await sleep(400);
 report.scrollUp = await evaluate(`(() => {
   const top = document.querySelector('[data-testid="scroll-to-top"]');
@@ -333,7 +331,7 @@ await openViaMenu('对话');
 report.chatList = await evaluate(`(() => {
   const rename = document.querySelectorAll('[aria-label^="改名"]');
   const more = Array.from(document.querySelectorAll('[data-chat-more]'));
-  const actions = () => document.querySelector('[aria-label="对话操作"]');
+  const actions = () => document.querySelector('[aria-label="对话操作"][data-open="true"]');
   const hiddenBefore = !actions();
   more[0]?.click();
   const labels = Array.from(actions()?.querySelectorAll('button') ?? [], (button) => button.textContent.trim());
@@ -364,7 +362,7 @@ report.pass =
   report.settings.modSection && report.settings.contextSizeSlider &&
   report.memorySheet.opened && report.memorySheet.summaryCount > 0 &&
   report.modSheet.opened && report.modSheet.hint &&
-  report.scrollDown.bottom && !report.scrollDown.top &&
+  report.silentProgramScroll && report.scrollDown.bottom && !report.scrollDown.top &&
   report.scrollDown.iconOnly && report.scrollDown.hasSvg && report.scrollDown.noBorder && report.scrollDown.hasShadow &&
   report.scrollUp.top && !report.scrollUp.bottom && report.scrollUp.iconOnly && report.scrollUp.hasSvg &&
   report.plusButton.exists && report.plusButton.iconOnly &&

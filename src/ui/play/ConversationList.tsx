@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import { copyConversation } from '../../core/storage/chatCopies';
 import {
   CONVERSATION_FILE_LIMIT, CONVERSATION_FILE_SUFFIX, exportConversation, importConversation,
@@ -10,11 +10,13 @@ import { useSession } from '../../state/useSession';
 import { downloadBytes } from '../cards/fileUtils';
 import { useClassicDialog } from '../components/ClassicDialog';
 import ChatActionIcon from './ChatActionIcon';
+import ChatActionDisclosure from './ChatActionDisclosure';
 import { moveChat, orderChats, readChatOrder, saveChatOrder } from './chatOrder';
 import { useChatReorder } from './useChatReorder';
 import './chatOrder.css';
 
 const iconButton = 'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-slate-500 active:bg-black/5 disabled:opacity-40';
+const menuButton = 'inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-1 text-[12px] active:bg-black/5 disabled:opacity-40';
 
 function canEdit() {
   const { streaming, summarizing } = useSession.getState();
@@ -38,6 +40,7 @@ export default function ConversationList({ cardId, activeId, scrollRef, locked, 
   const [chats, setChats] = useState<ChatRecord[]>([]);
   const [manual, setManual] = useState<string[]>([]);
   const [menu, setMenu] = useState<string | null>(null);
+  const actionsPrefix = useId();
   const [renaming, setRenaming] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const { confirm, dialog } = useClassicDialog();
@@ -162,9 +165,9 @@ export default function ConversationList({ cardId, activeId, scrollRef, locked, 
             </form>
           ) : (
             <>
-              <div className="flex items-center gap-0.5">
-                <button type="button" data-chat-drag-handle aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
-                  disabled={disabled} className="min-h-11 min-w-0 flex-1 rounded-xl px-1.5 text-left"
+              <div className="flex items-center gap-1.5">
+                <button type="button" data-motion="press" data-chat-drag-handle aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+                  disabled={disabled} className="min-h-11 min-w-0 flex-1 rounded-xl px-1.5 text-left active:bg-black/5"
                   onKeyDown={(event) => {
                     if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') || menu) return;
                     event.preventDefault();
@@ -177,39 +180,40 @@ export default function ConversationList({ cardId, activeId, scrollRef, locked, 
                   </div>
                   <div className="mt-0.5 text-[11px] text-slate-400">{new Date(chat.updatedAt).toLocaleString('zh-CN')}</div>
                 </button>
-                <button type="button" disabled={disabled} aria-label={'改名 ' + chat.title} className={iconButton}
+                <button type="button" data-motion="press" disabled={disabled} aria-label={'改名 ' + chat.title} className={iconButton}
                   onClick={() => { setMenu(null); setRenaming(chat.id); setTitle(chat.title); }}>
                   <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
                     <path d="M3 13h2.2l7-7-2.2-2.2-7 7V13zM10.6 4.6l1.6-1.6 2.2 2.2-1.6 1.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
                   </svg>
                 </button>
-                <button type="button" data-chat-more disabled={disabled} aria-expanded={menu === chat.id}
-                  aria-controls={menu === chat.id ? 'classic-chat-row-actions' : undefined}
+                <button type="button" data-motion="press" data-chat-more disabled={disabled} aria-expanded={menu === chat.id}
+                  aria-controls={actionsPrefix + '-' + chat.id}
                   aria-label={'更多操作：' + chat.title} className={iconButton}
                   onClick={() => setMenu((prior) => prior === chat.id ? null : chat.id)}>
                   <ChatActionIcon name="more" />
                 </button>
               </div>
-              {menu === chat.id && (
-                <div id="classic-chat-row-actions" role="group" aria-label="对话操作" data-motion="popover"
-                  className="flex flex-wrap items-center gap-1 border-t border-black/5 px-1 pt-1">
-                  <button type="button" disabled={disabled} className="inline-flex min-h-11 items-center gap-1 px-2 text-[12px] text-slate-700"
-                    onClick={() => void act('复制对话', async () => {
-                      const copy = await copyConversation(chat.id, undefined, target);
-                      if (current()) { toast('已复制对话'); await open(copy.id); }
-                    })}><ChatActionIcon name="copy" />复制对话</button>
-                  <button type="button" disabled={disabled} className="inline-flex min-h-11 items-center gap-1 px-2 text-[12px] text-slate-700"
-                    onClick={() => void act('导出对话', async () => {
-                      const { title: fileTitle, bytes } = await exportConversation(chat.id, target);
-                      if (!current()) return;
-                      const name = fileTitle.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().slice(0, 100) || '对话';
-                      downloadBytes(bytes, name + CONVERSATION_FILE_SUFFIX, 'application/json');
-                      toast('已导出对话；文件未加密，请妥善保管');
-                    })}><ChatActionIcon name="download" />导出对话</button>
-                  <button type="button" disabled={disabled} className="inline-flex min-h-11 items-center gap-1 px-2 text-[12px] text-red-600"
-                    onClick={() => void remove(chat)}><ChatActionIcon name="delete" />删除对话</button>
-                </div>
-              )}
+              <ChatActionDisclosure id={actionsPrefix + '-' + chat.id} label="对话操作" open={menu === chat.id}
+                className="mt-1 grid grid-cols-3 gap-2 border-t border-black/10 px-1 pb-1 pt-2">
+                <button type="button" data-motion="press" disabled={disabled} tabIndex={menu === chat.id ? 0 : -1}
+                  className={menuButton + ' text-slate-700'}
+                  onClick={() => void act('复制对话', async () => {
+                    const copy = await copyConversation(chat.id, undefined, target);
+                    if (current()) { toast('已复制对话'); await open(copy.id); }
+                  })}><ChatActionIcon name="copy" />复制对话</button>
+                <button type="button" data-motion="press" disabled={disabled} tabIndex={menu === chat.id ? 0 : -1}
+                  className={menuButton + ' text-slate-700'}
+                  onClick={() => void act('导出对话', async () => {
+                    const { title: fileTitle, bytes } = await exportConversation(chat.id, target);
+                    if (!current()) return;
+                    const name = fileTitle.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().slice(0, 100) || '对话';
+                    downloadBytes(bytes, name + CONVERSATION_FILE_SUFFIX, 'application/json');
+                    toast('已导出对话；文件未加密，请妥善保管');
+                  })}><ChatActionIcon name="download" />导出对话</button>
+                <button type="button" data-motion="press" disabled={disabled} tabIndex={menu === chat.id ? 0 : -1}
+                  className={menuButton + ' text-red-600'}
+                  onClick={() => void remove(chat)}><ChatActionIcon name="delete" />删除对话</button>
+              </ChatActionDisclosure>
             </>
           )}
         </div>

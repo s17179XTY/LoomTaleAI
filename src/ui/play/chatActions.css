@@ -1,0 +1,48 @@
+.dsh-chat-action-disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: grid-template-rows var(--dsh-motion-mid, 180ms) var(--dsh-motion-out, ease-out),
+    opacity var(--dsh-motion-fast, 120ms) ease-out,
+    visibility 0s linear var(--dsh-motion-mid, 180ms);
+}
+
+.dsh-chat-action-disclosure[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition-delay: 0s;
+}
+
+.dsh-chat-action-clip {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.dsh-chat-action-content {
+  translate: 0 -4px;
+  transition: translate var(--dsh-motion-mid, 180ms) var(--dsh-motion-out, ease-out);
+}
+
+.dsh-chat-action-disclosure[data-open="true"] .dsh-chat-action-content {
+  translate: 0 0;
+}
+
+.dsh-chat-tappable {
+  cursor: pointer;
+}
+
+.dsh-chat-tappable:has(> .dsh-chat-action-trigger:focus-visible) {
+  outline: 2px solid var(--dsh-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsh-chat-action-disclosure, .dsh-chat-action-content {
+    transition: none;
+  }
+}

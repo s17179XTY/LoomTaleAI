@@ -16,6 +16,7 @@ import CardPagePanel from './CardPagePanel';
 import Composer from './Composer';
 import ConversationList from './ConversationList';
 import { useMessageMotion } from './useMessageMotion';
+import { usePlayScroll } from './usePlayScroll';
 
 function formatTokens(n: number): string {
   return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
@@ -28,9 +29,6 @@ function MenuItem({ label, onClick }: { label: string; onClick: () => void }) {
     </button>
   );
 }
-
-/** 距底部多少 px 以內算「還貼著底部」。使用者往上滑超過這個距離就停止自動跟隨。 */
-const FOLLOW_THRESHOLD = 48;
 
 export default function PlayScreen() {
   const ready = useSession((s) => s.ready);
@@ -77,6 +75,7 @@ export default function PlayScreen() {
   const [pageOpen, setPageOpen] = useState(false);
   const [sheet, setSheet] = useState<'chats' | 'memory' | 'mods' | 'context' | 'thinking' | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [activeMessageActions, setActiveMessageActions] = useState<string | null>(null);
   // iOS 長時間聊天黑屏（WebProcess 被回收）：一次只渲染最近 60 條氣泡，往上載入更早的
   const [renderLimit, setRenderLimit] = useState(60);
   const [info, setInfo] = useState<ContextPreview | null>(null);
@@ -84,11 +83,6 @@ export default function PlayScreen() {
   const branching = useRef(false);
   const chatListScroll = useRef<HTMLDivElement>(null);
   const { confirm, dialog } = useClassicDialog();
-  const [follow, setFollow] = useState(true);
-  /** 浮動鈕的方向：往上滾顯示「回到顶部」、往下滾顯示「回到底部」 */
-  const [scrollHint, setScrollHint] = useState<'top' | 'bottom' | null>(null);
-  const lastScrollTop = useRef(0);
-  const scrollRef = useRef<HTMLDivElement>(null);
 
   const card = useSession((s) => s.card);
   const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
@@ -100,10 +94,14 @@ export default function PlayScreen() {
   const cardImages = resolveCardImages(card);
   const avatarUrl = useBlobUrl(cardImages.avatar?.bytes, cardImages.avatar?.mime);
   const hasMessages = messages.length > 0 || draft.length > 0;
-  useEffect(() => { setRenderLimit(60); }, [chatId]);
+  useEffect(() => { setRenderLimit(60); setActiveMessageActions(null); }, [chatId]);
   // 卡片打开时互动页占满聊天框；发出第一条消息后自动收起
   const showPage = Boolean(cardUiHtml) && (!hasMessages || pageOpen);
   const messageMotion = useMessageMotion(messages, chatId, streaming, Boolean(draft), !showPage);
+  const {
+    ref: scrollRef, hint: scrollHint, events: scrollEvents, hide: hideScrollHint, toBottom: scrollToBottom, toTop: scrollToTop,
+  } =
+    usePlayScroll(chatId, !showPage, messages.length, draft);
 
   useEffect(() => {
     void init();
@@ -122,55 +120,6 @@ export default function PlayScreen() {
   useEffect(() => {
     void refreshContext();
   }, [refreshContext, messages.length, draft, memories.length, chatId, dataVersion]);
-
-  /**
-   * 自動滾動 + 單一顆「回頂/回底」浮動鈕。
-   * - 只有使用者在底部時才自動跟隨（AI 吐字不會把畫面一直往下拉）
-   * - 往上滾 → 向上三角形「回到顶部」；往下滾 → 三角形轉成向下「回到底部」
-   * - 到頂 / 到底就淡出，不擋內容；按鈕有陰影與漸變動畫
-   */
-  const onScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_THRESHOLD;
-    const atTop = el.scrollTop <= 8;
-    setFollow(atBottom);
-    const prev = lastScrollTop.current;
-    lastScrollTop.current = el.scrollTop;
-    if (el.scrollTop < prev - 2) {
-      setScrollHint(atTop ? null : 'top');
-    } else if (el.scrollTop > prev + 2) {
-      setScrollHint(atBottom ? null : 'bottom');
-    } else if (atTop || atBottom) {
-      setScrollHint(null);
-    }
-  }, []);
-
-  const scrollToBottom = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    lastScrollTop.current = el.scrollTop;
-    setFollow(true);
-    setScrollHint(null);
-  }, []);
-
-  /** 回到最上面（找更早的内容时用） */
-  const scrollToTop = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTop = 0;
-    lastScrollTop.current = 0;
-    setFollow(false);
-    setScrollHint(null);
-  }, []);
-
-  useEffect(() => {
-    if (showPage || !follow) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [messages.length, draft, follow, showPage]);
 
   const openSheet = async (kind: 'chats' | 'memory' | 'mods' | 'context' | 'thinking') => {
     if (kind === 'mods') setMods(await listMods());
@@ -195,7 +144,7 @@ export default function PlayScreen() {
       await openChat(copy.id);
       if (useSession.getState().chatId === copy.id) {
         setPageOpen(false);
-        setFollow(true);
+        scrollToBottom();
         showToast('已建立分支，原对话不变');
       }
     } catch (error) {
@@ -317,7 +266,8 @@ export default function PlayScreen() {
           <>
             <div
               ref={scrollRef}
-              onScroll={onScroll}
+              {...scrollEvents}
+              data-chat-action-scroll
               data-testid="message-scroll"
               className="flex-1 overflow-y-auto py-2"
             >
@@ -331,29 +281,38 @@ export default function PlayScreen() {
                 </button>
               )}
               {ready &&
-                visibleMessages.map((m) => (
-                  <MessageBubble
-                    key={m.id}
-                    role={m.role}
-                    raw={m.raw}
-                    imageAssetIds={m.imageAssetIds}
-                    rules={regexRules}
-                    avatarText={m.role === 'assistant' ? avatarText : undefined}
-                    avatarUrl={m.role === 'assistant' ? (avatarUrl ?? undefined) : undefined}
-                    animateIn={messageMotion.ids.has(m.id)}
-                    showOptions={m.id === lastId && !draft && !streaming}
-                    onOption={(t) => void send(t)}
-                    actions={{
-                      locked,
-                      onCopy: m.raw ? () => void copyText(m.raw) : undefined,
-                      onRegenerate: m.role === 'assistant' && m.parentId && userIds.has(m.parentId)
-                        ? () => void branchTo(m.parentId!)
-                        : m.role === 'user' && m.id === lastId ? () => void regenerate() : undefined,
-                      onBranch: () => void branchFrom(m),
-                      onDelete: () => void removeMessage(m),
-                    }}
-                  />
-                ))}
+                visibleMessages.map((m) => {
+                  const regenerateAt = m.role === 'user' ? m.id : m.parentId;
+                  return (
+                    <MessageBubble
+                      key={m.id}
+                      role={m.role}
+                      raw={m.raw}
+                      imageAssetIds={m.imageAssetIds}
+                      rules={regexRules}
+                      avatarText={m.role === 'assistant' ? avatarText : undefined}
+                      avatarUrl={m.role === 'assistant' ? (avatarUrl ?? undefined) : undefined}
+                      animateIn={messageMotion.ids.has(m.id)}
+                      showOptions={m.id === lastId && !draft && !streaming}
+                      onOption={(t) => void send(t)}
+                      actionsOpen={activeMessageActions === m.id}
+                      onToggleActions={() => {
+                        hideScrollHint();
+                        setActiveMessageActions((open) => open === m.id ? null : m.id);
+                      }}
+                      actions={{
+                        locked,
+                        onCopy: m.raw ? () => void copyText(m.raw) : undefined,
+                        onRegenerate: regenerateAt && userIds.has(regenerateAt) ? () => {
+                          setActiveMessageActions(null);
+                          void branchTo(regenerateAt);
+                        } : undefined,
+                        onBranch: () => void branchFrom(m),
+                        onDelete: () => void removeMessage(m),
+                      }}
+                    />
+                  );
+                })}
               {draft && (
                 <MessageBubble role="assistant" raw={draft} streaming animateIn={messageMotion.draft} showOptions={false} onOption={() => {}} avatarText={avatarText} avatarUrl={avatarUrl ?? undefined} />
               )}
@@ -398,11 +357,12 @@ export default function PlayScreen() {
                 data-testid={scrollHint === 'top' ? 'scroll-to-top' : scrollHint === 'bottom' ? 'scroll-to-bottom' : 'scroll-button'}
                 onClick={scrollHint === 'bottom' ? scrollToBottom : scrollToTop}
                 aria-hidden={scrollHint === null}
+                tabIndex={scrollHint === null ? -1 : 0}
                 className={
-                  'pointer-events-auto flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-600 ' +
+                  'flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-600 ' +
                   'shadow-[0_8px_24px_rgba(16,24,40,0.18)] transition-all duration-300 ease-out ' +
                   (scrollHint
-                    ? 'translate-y-0 scale-100 opacity-100'
+                    ? 'pointer-events-auto translate-y-0 scale-100 opacity-100'
                     : 'pointer-events-none translate-y-2 scale-90 opacity-0')
                 }
               >
@@ -442,6 +402,7 @@ export default function PlayScreen() {
       {sheet && (
         <div data-motion="backdrop" className="absolute inset-0 z-20 flex flex-col justify-end bg-black/35" onClick={() => setSheet(null)}>
           <div ref={sheet === 'chats' ? chatListScroll : undefined} data-motion="panel"
+            data-chat-action-scroll={sheet === 'chats' || undefined}
             className="dsh-sheet max-h-[70%] overflow-y-auto p-4" onClick={(e) => e.stopPropagation()}>
             <div className="mb-3 flex items-center justify-between">
               <div className="text-[15px] font-semibold text-slate-800">
@@ -492,7 +453,7 @@ export default function PlayScreen() {
             {sheet === 'chats' && cardId && (
               <ConversationList key={db.name + ':' + cardId} cardId={cardId} activeId={chatId}
                 scrollRef={chatListScroll} locked={locked}
-                onOpened={() => { setSheet(null); setPageOpen(false); setFollow(true); }} />
+                onOpened={() => { setSheet(null); setPageOpen(false); scrollToBottom(); }} />
             )}
 
             {sheet === 'mods' && (

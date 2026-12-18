@@ -1,10 +1,11 @@
-import { useMemo } from 'react';
+import { useId, useMemo, useRef, type KeyboardEvent, type MouseEvent } from 'react';
 import { renderMessage } from '../../core/render/pipeline';
 import type { RegexRule } from '../../core/cards/regex';
 import Collapse from '../components/Collapse';
 import OptionBar from '../components/OptionBar';
 import { StoredChatImage } from './ChatImageView';
 import ChatActionIcon from './ChatActionIcon';
+import ChatActionDisclosure from './ChatActionDisclosure';
 
 export interface MessageActions {
   onRegenerate?: () => void;
@@ -16,20 +17,28 @@ export interface MessageActions {
 
 const actionClass = 'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-slate-500 active:bg-black/5 disabled:opacity-40';
 
-function MessageActionRow({ actions }: { actions?: MessageActions }) {
-  if (!actions) return null;
+function MessageActionRow({ id, actions, open }: { id: string; actions: MessageActions; open: boolean }) {
+  const buttons = [
+    ['branch', '分支', actions.onBranch],
+    ['copy', '复制文字', actions.onCopy],
+    ['retry', '在此重新生成', actions.onRegenerate],
+    ['delete', '删除消息', actions.onDelete],
+  ] as const;
   return (
-    <div role="group" aria-label="消息操作" className="flex items-center">
-      {actions.onBranch && <button type="button" aria-label="分支" className={actionClass} disabled={actions.locked} onClick={actions.onBranch}><ChatActionIcon name="branch" /></button>}
-      {actions.onCopy && <button type="button" aria-label="复制文字" className={actionClass} onClick={actions.onCopy}><ChatActionIcon name="copy" /></button>}
-      {actions.onRegenerate && <button type="button" aria-label="重新生成回复" className={actionClass} disabled={actions.locked} onClick={actions.onRegenerate}><ChatActionIcon name="retry" /></button>}
-      {actions.onDelete && <button type="button" aria-label="删除消息" className={actionClass} disabled={actions.locked} onClick={actions.onDelete}><ChatActionIcon name="delete" /></button>}
-    </div>
+    <ChatActionDisclosure id={id} label="消息操作" open={open} className="flex items-center px-1 py-1">
+      {buttons.map(([icon, label, run]) => run && (
+        <button key={icon} type="button" data-motion="press" aria-label={label} className={actionClass}
+          disabled={icon !== 'copy' && actions.locked} tabIndex={open ? 0 : -1} onClick={open ? run : undefined}>
+          <ChatActionIcon name={icon} />
+        </button>
+      ))}
+    </ChatActionDisclosure>
   );
 }
 
 export default function MessageBubble({
-  role, raw, onOption, showOptions, streaming, rules, actions, avatarText, avatarUrl, imageAssetIds, animateIn,
+  role, raw, onOption, showOptions, streaming, rules, actions, actionsOpen = false, onToggleActions,
+  avatarText, avatarUrl, imageAssetIds, animateIn,
 }: {
   role: 'user' | 'assistant';
   raw: string;
@@ -40,19 +49,47 @@ export default function MessageBubble({
   animateIn?: boolean;
   rules?: RegexRule[];
   actions?: MessageActions;
+  actionsOpen?: boolean;
+  onToggleActions?: () => void;
   avatarText?: string;
   /** 卡片自带的头像；没有就显示 avatarText 的首字 */
   avatarUrl?: string;
 }) {
   const result = useMemo(() => renderMessage(raw, { rules: role === 'assistant' ? rules : undefined }), [raw, rules, role]);
+  const actionId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const tappable = Boolean(actions && onToggleActions && !streaming);
+  const tapBubble = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.target instanceof Element && event.target.closest('a, button, input, select, textarea, summary')) return;
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed &&
+      (event.currentTarget.contains(selection.anchorNode) || event.currentTarget.contains(selection.focusNode))) return;
+    onToggleActions?.();
+  };
+  const closeWithEscape = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!tappable || !actionsOpen || event.key !== 'Escape') return;
+    event.stopPropagation();
+    trigger.current?.focus();
+    onToggleActions?.();
+  };
+  // Let keyboard users use a real button without nesting links, options or collapse controls inside it.
+  const actionTrigger = tappable && (
+    <button type="button" className="dsh-chat-action-trigger sr-only" ref={trigger}
+      aria-label="切换此消息的操作" aria-expanded={actionsOpen} aria-controls={actionId} onClick={onToggleActions} />
+  );
+  const actionRow = tappable && actions && <MessageActionRow id={actionId} actions={actions} open={actionsOpen} />;
+  const tapClass = tappable ? ' dsh-chat-tappable' : '';
 
   if (role === 'user') {
     return (
-      <div data-motion={animateIn ? 'message' : undefined} className="flex items-start justify-end gap-2 px-3 py-2">
+      <div data-motion={animateIn ? 'message' : undefined} onKeyDown={closeWithEscape}
+        className="flex items-start justify-end gap-2 px-3 py-2">
         <div className="flex max-w-[78%] flex-col items-end">
           <div
-            className="dsh-bubble-user min-w-0 max-w-full whitespace-pre-wrap break-words px-3.5 py-2.5 text-left leading-relaxed"
+            className={'dsh-bubble-user min-w-0 max-w-full whitespace-pre-wrap break-words px-3.5 py-2.5 text-left leading-relaxed' + tapClass}
+            onClick={tappable ? tapBubble : undefined}
           >
+            {actionTrigger}
             {imageAssetIds?.length ? (
               <span className="flex flex-col items-start gap-2">
                 {imageAssetIds.map((assetId, index) => <StoredChatImage key={assetId} assetId={assetId} index={index} />)}
@@ -60,7 +97,7 @@ export default function MessageBubble({
               </span>
             ) : raw}
           </div>
-          <MessageActionRow actions={actions} />
+          {actionRow}
         </div>
         <div className="dsh-avatar">你</div>
       </div>
@@ -68,14 +105,17 @@ export default function MessageBubble({
   }
 
   return (
-    <div data-motion={animateIn ? 'message' : undefined} className="flex items-start gap-2 px-3 py-2">
+    <div data-motion={animateIn ? 'message' : undefined} onKeyDown={closeWithEscape}
+      className="flex items-start gap-2 px-3 py-2">
       <div className="dsh-avatar overflow-hidden">
         {avatarUrl ? <img src={avatarUrl} alt="" className="h-full w-full object-cover" /> : (avatarText || 'AI')}
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
         <div
-          className="dsh-bubble block w-full px-3.5 py-3 text-left leading-[1.85] text-slate-800"
+          className={'dsh-bubble block w-full px-3.5 py-3 text-left leading-[1.85] text-slate-800' + tapClass}
+          onClick={tappable ? tapBubble : undefined}
         >
+          {actionTrigger}
           {result.blocks.map((b, i) => {
             if (b.kind === 'collapse') {
               return (
@@ -111,7 +151,7 @@ export default function MessageBubble({
           </p>
         )}
 
-        {!streaming && <MessageActionRow actions={actions} />}
+        {actionRow}
       </div>
     </div>
   );
