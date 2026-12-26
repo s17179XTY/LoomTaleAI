@@ -116,15 +116,22 @@ export async function updateSummaryText(
   text: string,
   userText?: string,
   assistantText?: string,
-): Promise<void> {
-  const row = await db.memories.get(id);
-  if (!row) return;
-  // 手动编辑以使用者写的为准，但给一个整体保险（合并条目的上限，而不是单对的 200 字）
-  await db.memories.put({
-    ...row,
-    text: clip(text, MERGED_MAX_CHARS),
-    userText: userText === undefined ? row.userText : clip(userText, MERGED_MAX_CHARS),
-    assistantText: assistantText === undefined ? row.assistantText : clip(assistantText, MERGED_MAX_CHARS),
+): Promise<MemoryRecord> {
+  const target = db;
+  return target.transaction('rw', target.memories, async () => {
+    const row = await target.memories.get(id);
+    if (!row || row.tier !== 'summary' || row.origin === 'deleted') throw new Error('摘要已不存在，请重新打开记忆库。');
+    if (!text.trim()) throw new Error('摘要不能为空。如要移除，请使用删除。');
+    const limit = Math.max(MERGED_MAX_CHARS, row.text.length);
+    if (text.length > limit) throw new Error(`摘要过长，请缩短至 ${limit} 字以内。`);
+    // 整段手改后原来的分段已失效。下次压缩要从新正文取衔接内容，而非旧 assistantText。
+    const updated = {
+      ...row, text, tokenCount: Math.ceil(text.length / 2),
+      userText: userText === undefined ? undefined : clip(userText, MERGED_MAX_CHARS),
+      assistantText: assistantText === undefined ? undefined : clip(assistantText, MERGED_MAX_CHARS),
+    };
+    await target.memories.put(updated);
+    return updated;
   });
 }
 

@@ -4,7 +4,6 @@ import { findText, packCard, unpackCard, type CardPackage } from '../cards/packa
 import { CARD_SPEC, parseWorldbookFile, parseRegexFile, serializeCardJson } from '../cards/spec';
 import type { WbEntryInput } from '../assembler/types';
 import type { RegexScriptJson } from '../cards/spec';
-import { seedPackage } from './seedPackage';
 
 export async function saveCardPackage(pkg: CardPackage): Promise<string> {
   const id = pkg.json.id || newId('card_');
@@ -121,6 +120,9 @@ function backfillImageRefs(
 }
 
 export async function ensureSeedCard(): Promise<string> {
+  const target = db;
+  const { seedPackage } = await import('./seedPackage');
+  if (target !== db) throw new Error('本机资料已切换，请重新打开卡片。');
   const pkg = seedPackage();
   const existing = await db.cards.get(pkg.json.id);
   if (existing) {
@@ -178,11 +180,17 @@ export async function listCards(): Promise<CardRecord[]> {
 }
 
 export async function deleteCard(cardId: string): Promise<void> {
-  const rows = await db.cardFiles.where('cardId').equals(cardId).toArray();
-  for (const r of rows) if (r.assetId) await db.assets.delete(r.assetId);
-  await db.cardFiles.where('cardId').equals(cardId).delete();
-  await db.chats.where('cardId').equals(cardId).delete();
-  await db.cards.delete(cardId);
+  const target = db;
+  await target.transaction('rw', [target.chats, target.localDrafts, target.cardFiles, target.assets, target.cards], async () => {
+    const rows = await target.cardFiles.where('cardId').equals(cardId).toArray();
+    for (const r of rows) if (r.assetId) await target.assets.delete(r.assetId);
+    await target.cardFiles.where('cardId').equals(cardId).delete();
+    const chats = target.chats.where('cardId').equals(cardId);
+    const keys = await chats.primaryKeys();
+    if (keys.length) await target.localDrafts.where('chatId').anyOf(keys).delete();
+    await chats.delete();
+    await target.cards.delete(cardId);
+  });
 }
 
 export function worldbookOf(pkg: CardPackage): WbEntryInput[] {

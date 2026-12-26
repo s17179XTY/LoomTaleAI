@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { lazy, useEffect, useRef, useState, type MouseEvent } from 'react';
 import PlayScreen from './play/PlayScreen';
-import CardListScreen from './cards/CardListScreen';
-import CardEditorScreen from './cards/CardEditorScreen';
-import SettingsScreen from './settings/SettingsScreen';
+import Deferred from './components/Deferred';
 import { useNav } from '../state/useNav';
 import { useSetting } from '../state/useSetting';
 import { useSync } from '../state/useSync';
 import { useBindTheme } from '../state/useTheme';
 import './motion.css';
+
+const CardListScreen = lazy(() => import('./cards/CardListScreen'));
+const CardEditorScreen = lazy(() => import('./cards/CardEditorScreen'));
+const SettingsScreen = lazy(() => import('./settings/SettingsScreen'));
 
 const TABS: { key: 'cards' | 'play' | 'settings'; label: string; icon: string }[] = [
   { key: 'cards', label: '卡片', icon: '📚' },
@@ -80,12 +82,11 @@ export default function AppShell() {
       <div key={editorOpen ? 'editor' : tab} data-motion="page" className="min-h-0 flex-1">
         {!restoredDatabase ? (
           <div role="status" className="p-4 text-[13px] text-slate-500">正在打开本机资料…</div>
-        ) : editorOpen ? (
-          <CardEditorScreen cardId={editingCardId} />
-        ) : tab === 'cards' ? (
-          <CardListScreen />
-        ) : tab === 'settings' ? (
-          <SettingsScreen />
+        ) : editorOpen || tab !== 'play' ? (
+          <Deferred onCancel={() => editorOpen ? useNav.getState().closeEditor() : setTab('play')}>
+            {editorOpen ? <CardEditorScreen cardId={editingCardId} />
+              : tab === 'cards' ? <CardListScreen /> : <SettingsScreen />}
+          </Deferred>
         ) : (
           <PlayScreen />
         )}

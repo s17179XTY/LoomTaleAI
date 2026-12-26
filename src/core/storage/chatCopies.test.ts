@@ -4,6 +4,7 @@ import { deleteChatMessages } from './chatImages';
 import { summariesForPath } from './memoryStore';
 import type { ChatRecord, MemoryRecord, MessageRecord } from './types';
 import { copyConversation } from './chatCopies';
+import { replyVersions, selectReplyPath } from './replyVersions';
 import { exportConversation, importConversation } from './conversationFile';
 
 let seq = 0;
@@ -47,6 +48,20 @@ beforeEach(async () => {
 });
 
 describe('对话复制', () => {
+  it('记住嵌套路线所选的旧回复，拒绝切换到其他轮或过期路径', async () => {
+    await db.messages.put({ ...rows[3], id: 'a2-new', raw: '另一个结局', createdAt: 10 });
+    const choose = (leaf: string, from: string, to: string) => db.transaction('rw', db.chats, db.messages, db.syncState,
+      () => selectReplyPath(db, source.id, leaf, from, to));
+    expect(await replyVersions(db, source.id, 'u2')).toEqual(['a2', 'a2-new']);
+    await expect(choose('a2', 'a1', 'a2-new')).rejects.toThrow('同一轮');
+    expect((await choose('a2', 'a1', 'alt')).map((m) => m.id)).toEqual(['u1', 'alt']);
+    await expect(choose('a2', 'a1', 'alt')).rejects.toThrow('对话已改变');
+    expect((await choose('alt', 'alt', 'a1')).at(-1)?.id).toBe('a2');
+    expect((await choose('a2', 'a2', 'a2-new')).at(-1)?.id).toBe('a2-new');
+    await choose('a2-new', 'a1', 'alt');
+    expect((await choose('alt', 'alt', 'a1')).at(-1)?.id).toBe('a2-new');
+    expect(await db.messages.count()).toBe(6);
+  });
   it('复制完整消息树和设置，新 ID 隔离父子、摘要和拥有者；删除原消息后副本的图片还在', async () => {
     const copy = await copyConversation(source.id);
     const messages = await db.messages.where('chatId').equals(copy.id).sortBy('createdAt');

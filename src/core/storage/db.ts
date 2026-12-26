@@ -1,4 +1,5 @@
 import Dexie, { type Table } from 'dexie';
+import type { ChatImageDraft } from './chatImages';
 import type {
   AssetRecord, CardFileRecord, CardRecord, CardUiStateRecord, ChatRecord, ConfigRecord,
   MemoryRecord, MessageRecord, ModelPresetRecord, ModRecord, ProviderRecord, RegexScriptRecord,
@@ -8,6 +9,10 @@ import type {
 /** 待推送佇列：主鍵是 [kind+id]，所以同一筆改十次也只留一筆 */
 export interface OutboxRecord { kind: string; id: string; deleted: 0 | 1; queuedAt: number; changeId?: string }
 export interface SyncStateRecord { key: string; value: string }
+// 分行存储，逐字保存时不必重复复制大图或裁切原图。
+export type LocalDraftRecord =
+  | { chatId: string; part: 'text'; text: string }
+  | { chatId: string; part: 'images'; images: readonly ChatImageDraft[] };
 /**
  * 每筆記錄已同步到第幾個版本。
  * 刻意**不放在記錄本身**（例如 row.__rev）：App 的正常寫入是整筆覆蓋，
@@ -66,6 +71,7 @@ export class DshDB extends Dexie {
   syncRev!: Table<SyncRevRecord, [string, string]>;
   syncConflicts!: Table<ConflictRecord, number>;
   blobState!: Table<BlobStateRecord, string>;
+  localDrafts!: Table<LocalDraftRecord, [string, 'text' | 'images']>;
 
   constructor(name = DEFAULT_DB_NAME) {
     super(name);
@@ -94,6 +100,7 @@ export class DshDB extends Dexie {
     });
     // v3：MOD（可热插拔的提示词）
     this.version(3).stores({ mods: 'id, enabled, order' });
+    this.version(4).stores({ localDrafts: '[chatId+part], chatId' });
   }
 }
 

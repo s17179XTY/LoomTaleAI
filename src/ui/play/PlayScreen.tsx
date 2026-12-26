@@ -1,15 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { NO_MODEL_LABEL, useSession, type ContextPreview } from '../../state/useSession';
 import { useSettingFlag } from '../../state/useSetting';
 import { useData } from '../../state/useData';
 import { useNav } from '../../state/useNav';
-import { updateSummaryText } from '../../core/storage/memoryStore';
+import { useComposer } from '../../state/useComposer';
 import { listMods, setModEnabled } from '../../core/storage/modRepo';
 import type { MessageRecord, ModRecord } from '../../core/storage/types';
 import { useBlobUrl } from '../cards/useAssetUrl';
 import { resolveCardImages } from '../cards/cardAssets';
 import { db } from '../../core/storage/db';
 import { copyConversation } from '../../core/storage/chatCopies';
+import { replyVersions } from '../../core/storage/replyVersions';
 import { useClassicDialog } from '../components/ClassicDialog';
 import MessageBubble from './MessageBubble';
 import CardPagePanel from './CardPagePanel';
@@ -17,6 +18,7 @@ import Composer from './Composer';
 import ConversationList from './ConversationList';
 import { useMessageMotion } from './useMessageMotion';
 import { usePlayScroll } from './usePlayScroll';
+import { ReadingControls, useReadingMode } from './ReadingMode';
 
 function formatTokens(n: number): string {
   return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
@@ -56,6 +58,7 @@ export default function PlayScreen() {
   const regenerate = useSession((s) => s.regenerate);
   const deleteMessage = useSession((s) => s.deleteMessage);
   const removeMemory = useSession((s) => s.removeMemory);
+  const editMemory = useSession((s) => s.editMemory);
   const openChat = useSession((s) => s.openChat);
   const newChat = useSession((s) => s.newChat);
   const dataVersion = useData((s) => s.version);
@@ -76,6 +79,8 @@ export default function PlayScreen() {
   const [sheet, setSheet] = useState<'chats' | 'memory' | 'mods' | 'context' | 'thinking' | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeMessageActions, setActiveMessageActions] = useState<string | null>(null);
+  const [versions, setVersions] = useState<string[]>([]);
+  const versionAnchor = useRef<{ id: string; top: number } | null>(null);
   // iOS 長時間聊天黑屏（WebProcess 被回收）：一次只渲染最近 60 條氣泡，往上載入更早的
   const [renderLimit, setRenderLimit] = useState(60);
   const [info, setInfo] = useState<ContextPreview | null>(null);
@@ -95,6 +100,39 @@ export default function PlayScreen() {
   const avatarUrl = useBlobUrl(cardImages.avatar?.bytes, cardImages.avatar?.mime);
   const hasMessages = messages.length > 0 || draft.length > 0;
   useEffect(() => { setRenderLimit(60); setActiveMessageActions(null); }, [chatId]);
+  const activeReply = messages.find((m) => m.id === activeMessageActions && m.role === 'assistant');
+  useEffect(() => {
+    const target = db;
+    if (!activeReply?.parentId || !userIds.has(activeReply.parentId)) {
+      setVersions([]);
+      return;
+    }
+    let current = true;
+    void replyVersions(target, activeReply.chatId, activeReply.parentId).then((ids) => {
+      if (current && target === db) setVersions(ids);
+    }).catch(() => { if (current && target === db) showToast('无法读取回复版本'); });
+    return () => { current = false; };
+  }, [activeReply, userIds, showToast]);
+
+  const chooseVersion = async (id: string) => {
+    if (locked || branching.current || !activeReply || !id) return;
+    const target = db;
+    const top = scrollRef.current?.querySelector('.dsh-chat-action-disclosure[data-open="true"]')?.getBoundingClientRect().top;
+    branching.current = true;
+    setCopying(true);
+    try {
+      if (await useSession.getState().switchReply(activeReply.id, id)) {
+        if (top !== undefined) versionAnchor.current = { id, top };
+        setActiveMessageActions(id);
+        hideScrollHint();
+      }
+    } catch (err) {
+      if (target === db) showToast(err instanceof Error ? err.message : '无法切换回复版本');
+    } finally {
+      branching.current = false;
+      setCopying(false);
+    }
+  };
   // 卡片打开时互动页占满聊天框；发出第一条消息后自动收起
   const showPage = Boolean(cardUiHtml) && (!hasMessages || pageOpen);
   const messageMotion = useMessageMotion(messages, chatId, streaming, Boolean(draft), !showPage);
@@ -103,27 +141,76 @@ export default function PlayScreen() {
   } =
     usePlayScroll(chatId, !showPage, messages.length, draft);
 
+  const canRead = ready && !showPage && hasMessages;
+  const reader = useReadingMode(chatId, canRead, scrollRef, hideScrollHint);
+  const enterReading = () => {
+    setMenuOpen(false);
+    setActiveMessageActions(null);
+    reader.change('reading');
+    showToast('轻触正文即可回复，再点一下收起');
+  };
+  const submit: Parameters<typeof Composer>[0]['onSend'] = (text, images) => {
+    if (reader.active) {
+      scrollToBottom();
+      reader.change('reading');
+    }
+    void send(text, images, true);
+  };
   useEffect(() => {
-    void init();
-  }, [init]);
+    if (reader.active && !streaming && !summarizing && error) reader.change('tools');
+  }, [error, streaming, summarizing]);
+
+  // 旧版本可能有很长的后续。切换时尽量让左右箭头停在手指下，不因条数变化跳到底部。
+  useLayoutEffect(() => {
+    const anchor = versionAnchor.current;
+    if (!anchor || activeMessageActions !== anchor.id) return;
+    versionAnchor.current = null;
+    const box = scrollRef.current;
+    const row = box?.querySelector('.dsh-chat-action-disclosure[data-open="true"]');
+    if (box && row) box.scrollTop += row.getBoundingClientRect().top - anchor.top;
+  }, [activeMessageActions, scrollRef]);
+
+  useEffect(() => {
+    void init().catch(() => showToast('无法打开本机资料或演示卡，请检查网络和储存空间后重试。'));
+  }, [init, showToast]);
 
   // 換庫（登入 / 登出）或同步拉進新資料之後，把畫面上的資料重讀一次
   useEffect(() => {
     if (dataVersion > 0) void reload();
   }, [dataVersion, reload]);
 
-  // 上下文占用：跑一次本地组装（不发请求），数字与真正发送时同一套
-  const refreshContext = useCallback(async () => {
-    setInfo(await preview());
-  }, [preview]);
-
+  // 输入停顿后才刷新，避免每次按键重绘整页、每个流式片段重读整段对话。
+  const contextOpen = sheet === 'context';
+  useEffect(() => { setInfo(null); }, [chatId]);
   useEffect(() => {
-    void refreshContext();
-  }, [refreshContext, messages.length, draft, memories.length, chatId, dataVersion]);
+    if (!chatId) return;
+    let version = 0;
+    let timer: number | undefined;
+    const refresh = async () => {
+      const ticket = ++version;
+      try {
+        const next = await preview();
+        if (ticket === version) setInfo(next);
+      } catch {
+        if (ticket === version) {
+          setInfo(null);
+          if (contextOpen) showToast('暂时无法估算上下文，请重试');
+        }
+      }
+    };
+    void refresh();
+    const unsubscribe = useComposer.subscribe((next, previous) => {
+      if (next.texts[chatId] === previous.texts[chatId] &&
+          next.images[chatId]?.length === previous.images[chatId]?.length) return;
+      version++;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(refresh, 250);
+    });
+    return () => { version++; window.clearTimeout(timer); unsubscribe(); };
+  }, [preview, messages, memories, chatId, dataVersion, contextOpen, memoryOn, mods, modelLabel, showToast]);
 
   const openSheet = async (kind: 'chats' | 'memory' | 'mods' | 'context' | 'thinking') => {
     if (kind === 'mods') setMods(await listMods());
-    if (kind === 'context') setInfo(await preview());
     setMenuOpen(false);
     setSheet(kind);
   };
@@ -184,8 +271,17 @@ export default function PlayScreen() {
   const waiting = streaming && draft.length === 0;
 
   return (
-    <div className="relative flex h-full flex-col bg-[var(--dsh-bg)]">
-      <header className="dsh-header sticky top-0 z-10 px-4 pb-2.5 pt-3.5">
+    <div className="relative flex h-full flex-col bg-[var(--dsh-bg)]"
+      data-reading={reader.active ? (reader.tools ? 'tools' : 'quiet') : undefined}
+      data-faces={reader.active && reader.format.faces || undefined}
+      data-bubbles={reader.active && reader.format.bubbles || undefined}
+      style={reader.active ? reader.style : undefined}
+      onKeyDown={(e) => {
+        if (!reader.active || e.defaultPrevented || e.key !== 'Escape' || sheet ||
+            (e.target instanceof Element && e.target.closest('dialog'))) return;
+        reader.change(reader.tools ? 'reading' : 'chat');
+      }}>
+      <header hidden={reader.active} className="dsh-header sticky top-0 z-10 px-4 pb-2.5 pt-3.5">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="truncate text-[15px] font-semibold text-slate-800">{cardName || '加载中…'}</div>
@@ -203,6 +299,13 @@ export default function PlayScreen() {
           </div>
           {/* 右上角：+ 新对话、⋮ 菜单。图标不要边框、菜单宽度跟着文字走（使用者要求） */}
           <div className="flex shrink-0 items-center gap-0.5">
+            {canRead && <button type="button" aria-label="沉浸阅读" data-motion="press" onClick={enterReading}
+              className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--dsh-blue)] active:bg-black/5">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+                strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 6C9 4 5 4 2 5v14c4-1.3 7-1 10 1 3-2 6-2.3 10-1V5c-3-1-7-1-10 1v14" />
+              </svg>
+            </button>}
             <button
               type="button"
               data-testid="play-new-chat"
@@ -239,6 +342,7 @@ export default function PlayScreen() {
                   {cardUiHtml && hasMessages && !pageOpen && (
                     <MenuItem label="互动页" onClick={() => { setPageOpen(true); setMenuOpen(false); }} />
                   )}
+                  {canRead && <MenuItem label="沉浸阅读" onClick={enterReading} />}
                   <MenuItem label="对话" onClick={() => void openSheet('chats')} />
                   <MenuItem label={`MOD${modsOn > 0 ? ' · ' + modsOn + ' 开' : ''}`} onClick={() => void openSheet('mods')} />
                   <MenuItem label={`记忆${memories.length > 0 ? ' · ' + memories.length : ''}`} onClick={() => void openSheet('memory')} />
@@ -267,6 +371,13 @@ export default function PlayScreen() {
             <div
               ref={scrollRef}
               {...scrollEvents}
+              onClick={reader.toggle}
+              tabIndex={reader.active ? 0 : undefined}
+              onKeyDown={(event) => {
+                if (reader.active && event.target === event.currentTarget && event.key === 'Enter') {
+                  reader.change(reader.tools ? 'reading' : 'tools');
+                } else scrollEvents.onKeyDown(event);
+              }}
               data-chat-action-scroll
               data-testid="message-scroll"
               className="flex-1 overflow-y-auto py-2"
@@ -286,6 +397,7 @@ export default function PlayScreen() {
                   return (
                     <MessageBubble
                       key={m.id}
+                      reading={reader.active}
                       role={m.role}
                       raw={m.raw}
                       imageAssetIds={m.imageAssetIds}
@@ -296,12 +408,15 @@ export default function PlayScreen() {
                       showOptions={m.id === lastId && !draft && !streaming}
                       onOption={(t) => void send(t)}
                       actionsOpen={activeMessageActions === m.id}
-                      onToggleActions={() => {
+                      onToggleActions={reader.active ? undefined : () => {
                         hideScrollHint();
                         setActiveMessageActions((open) => open === m.id ? null : m.id);
                       }}
                       actions={{
                         locked,
+                        versions: activeReply?.id === m.id && versions.length > 1 && versions.includes(m.id)
+                          ? { ids: versions, current: versions.indexOf(m.id), select: (id) => void chooseVersion(id) }
+                          : undefined,
                         onCopy: m.raw ? () => void copyText(m.raw) : undefined,
                         onRegenerate: regenerateAt && userIds.has(regenerateAt) ? () => {
                           setActiveMessageActions(null);
@@ -314,7 +429,7 @@ export default function PlayScreen() {
                   );
                 })}
               {draft && (
-                <MessageBubble role="assistant" raw={draft} streaming animateIn={messageMotion.draft} showOptions={false} onOption={() => {}} avatarText={avatarText} avatarUrl={avatarUrl ?? undefined} />
+                <MessageBubble role="assistant" reading={reader.active} raw={draft} streaming animateIn={messageMotion.draft} showOptions={false} onOption={() => {}} avatarText={avatarText} avatarUrl={avatarUrl ?? undefined} />
               )}
               {waiting && (
                 <div className="flex items-start gap-2 px-3 py-2" data-testid="waiting-hint">
@@ -350,7 +465,7 @@ export default function PlayScreen() {
               单颗浮动圆钮（参考风月）：往上滚显示向上三角「回到顶部」，往下滚三角向左转成向下「回到底部」。
               有阴影、渐入渐出；到顶 / 到底时淡出。图标按钮里永远没有文字。
             */}
-            <div className="pointer-events-none absolute bottom-3 right-3 z-10">
+            <div hidden={reader.active} className="pointer-events-none absolute bottom-3 right-3 z-10">
               <button
                 type="button"
                 aria-label={scrollHint === 'bottom' ? '回到底部' : '回到顶部'}
@@ -381,23 +496,26 @@ export default function PlayScreen() {
       {showPage && cardUiHtml && error && (
         <p role="alert" className="mx-3 my-1 rounded-xl bg-red-50 px-3 py-2 text-[12px] text-red-600">{error}</p>
       )}
-      <Composer
-        key={chatId ?? 'default'}
-        draftKey={chatId ?? 'default'}
-        disabled={!ready || copying}
-        streaming={streaming}
-        summarizing={summarizing}
-        contextPercent={info && info.budget > 0 && info.totalTokens > 0
-          ? Math.max(1, Math.round((info.totalTokens / info.budget) * 100))
-          : 0}
-        restoreText={restoreInput}
-        restoreImages={restoreImages}
-        noModel={noModel}
-        onConsumeRestore={consumeRestoreInput}
-        onSend={(t, images) => void send(t, images)}
-        onStop={stop}
-        onOpenContext={() => void openSheet('context')}
-      />
+      <ReadingControls reader={reader} scroll={scrollRef} title={cardName} busy={streaming || summarizing} stop={stop}>
+        <Composer
+          key={chatId ?? 'default'}
+          reading={reader.active}
+          draftKey={chatId ?? 'default'}
+          disabled={!ready || copying}
+          streaming={streaming}
+          summarizing={summarizing}
+          contextPercent={info && info.budget > 0 && info.totalTokens > 0
+            ? Math.max(1, Math.round((info.totalTokens / info.budget) * 100))
+            : 0}
+          restoreText={restoreInput}
+          restoreImages={restoreImages}
+          noModel={noModel}
+          onConsumeRestore={consumeRestoreInput}
+          onSend={submit}
+          onStop={stop}
+          onOpenContext={() => void openSheet('context')}
+        />
+      </ReadingControls>
 
       {sheet && (
         <div data-motion="backdrop" className="absolute inset-0 z-20 flex flex-col justify-end bg-black/35" onClick={() => setSheet(null)}>
@@ -572,6 +690,7 @@ export default function PlayScreen() {
                         <button
                           type="button"
                           className="text-slate-400"
+                          disabled={locked}
                           onClick={() => { setEditingSummary(m.id); setSummaryDraft(m.text); }}
                         >
                           编辑
@@ -591,10 +710,17 @@ export default function PlayScreen() {
                           <button
                             type="button"
                             className="dsh-btn flex-1 py-2 text-[12px]"
+                            disabled={locked}
                             onClick={async () => {
-                              await updateSummaryText(m.id, summaryDraft);
-                              setEditingSummary(null);
-                              showToast('摘要已更新');
+                              const target = db;
+                              try {
+                                await editMemory(m.id, summaryDraft);
+                                if (!stillEditing(target, chatId)) return;
+                                setEditingSummary(null);
+                                showToast('摘要已更新');
+                              } catch (err) {
+                                if (stillEditing(target, chatId)) showToast(err instanceof Error ? err.message : '保存失败，请重试');
+                              }
                             }}
                           >
                             保存

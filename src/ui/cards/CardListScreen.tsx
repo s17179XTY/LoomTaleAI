@@ -7,6 +7,7 @@ import { exportDshPng, importAnyPng, MAX_PNG_CARD_BYTES } from '../../core/cards
 import { useNav } from '../../state/useNav';
 import { useClassicDialog } from '../components/ClassicDialog';
 import { useSession } from '../../state/useSession';
+import { useComposer } from '../../state/useComposer';
 import { useData } from '../../state/useData';
 import { useRecentPlay } from '../../state/useRecentPlay';
 import { downloadBytes, readFileBytes } from './fileUtils';
@@ -299,11 +300,20 @@ function CardLibrary({ library, dataVersion }: { library: string; dataVersion: n
     const target = db;
     setBusy(true);
     try {
-      const chatCount = await db.chats.where('cardId').equals(id).count();
+      const chatIds = await target.chats.where('cardId').equals(id).primaryKeys();
+      const chatCount = chatIds.length;
       if (currentDbName() !== library) return;
       const effects = chatCount > 0 ? '\n' + chatCount + ' 个关联对话也会从对话列表中移除。' : '\n这张卡片没有关联对话。';
       if (!await confirm('删除卡片？', '删除「' + name + '」。' + effects + '\n此操作无法撤销。') || target !== db) return;
+      const current = useSession.getState();
+      if (current.cardId === id && (current.streaming || current.summarizing)) {
+        showToast('请先停止生成或等待本轮结束。');
+        return;
+      }
       await deleteCard(id);
+      if (target !== db) return;
+      for (const key of chatIds) useComposer.getState().forget(key);
+      if (useSession.getState().cardId === id) useSession.getState().reset();
       await refresh();
       showToast('已删除卡片');
     } catch (err) {

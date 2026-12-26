@@ -137,7 +137,8 @@ function context(client: SyncClient, database: DshDB, signal?: AbortSignal): Eng
 async function snapshotAnonymousData(source: DshDB): Promise<Array<{ name: string; rows: unknown[] }>> {
   const snapshot: Array<{ name: string; rows: unknown[] }> = [];
   for (const table of source.tables) {
-    if (LOCAL_ONLY_TABLES.includes(table.name)) continue;
+    // 首次注册会清空匿名库；只随本机对话迁移草稿，不将草稿注册为同步种类。
+    if (LOCAL_ONLY_TABLES.includes(table.name) && table.name !== 'localDrafts') continue;
     const rows = await source.table(table.name).toArray();
     if (rows.length > 0) snapshot.push({ name: table.name, rows });
   }
@@ -316,8 +317,8 @@ export const useSync = create<SyncUiState & SyncActions>((set, get) => ({
       currentDek = dek;
       dekReady = true;   // 帳號已經真的建好了：之後再失敗也不能退回註冊表單
 
-      const snapshot = await snapshotAnonymousData(anonymous);
       await stopActiveGeneration();
+      const snapshot = await snapshotAnonymousData(anonymous);
       const account = await switchDatabase(dbNameFor(name));
       // 先把資料完整寫進帳號庫，成功之後才清匿名庫：
       // 這樣「寫帳號庫失敗（額度/斷網）」時，使用者註冊前的卡片與對話不會兩邊都沒有。

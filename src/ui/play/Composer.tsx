@@ -1,11 +1,13 @@
-import { useLayoutEffect, useRef, useState, type ChangeEvent } from 'react';
+import { lazy, useLayoutEffect, useRef, useState, type ChangeEvent } from 'react';
 import { useComposer } from '../../state/useComposer';
 import {
   CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_MAX_EDGE, MAX_CHAT_IMAGES, chatImageDraft, prepareChatImage,
   type ChatImage, type ChatImageDraft,
 } from '../../core/storage/chatImages';
-import ImageCrop from '../components/ImageCrop';
+import Deferred from '../components/Deferred';
 import { useChatImageUrl } from './ChatImageView';
+
+const ImageCrop = lazy(() => import('../components/ImageCrop'));
 
 const NO_IMAGES: readonly ChatImageDraft[] = [];
 interface EditDraft {
@@ -27,12 +29,13 @@ interface EditDraft {
  */
 export default function Composer({
   draftKey, disabled, noModel, streaming, summarizing, contextPercent, restoreText, restoreImages, onConsumeRestore,
-  onSend, onStop, onOpenContext,
+  onSend, onStop, onOpenContext, reading,
 }: {
   /** 草稿归属（对话 id）；换对话就换一份草稿 */
   draftKey: string;
   disabled?: boolean;
   noModel?: boolean;
+  reading?: boolean;
   streaming?: boolean;
   summarizing?: boolean;
   /** 0–100，画成输入框右边的环形进度图标 */
@@ -59,8 +62,12 @@ export default function Composer({
   // 在第一个字之前按停止或发送被拒 → 恢复完整草稿，包括只发图片的情况。
   useLayoutEffect(() => {
     if (restoreText !== null && restoreText !== undefined) {
-      useComposer.getState().setText(key, restoreText);
-      useComposer.getState().setImages(key, restoreImages ?? NO_IMAGES);
+      // 剧情选项直接发送，不经过 submit，也没有清空玩家正在写的草稿。
+      const drafts = useComposer.getState();
+      if (!drafts.texts[key] && !drafts.images[key]?.length) {
+        drafts.setText(key, restoreText);
+        drafts.setImages(key, restoreImages ?? NO_IMAGES);
+      }
       onConsumeRestore?.();
     }
   }, [key, onConsumeRestore, restoreImages, restoreText]);
@@ -75,7 +82,7 @@ export default function Composer({
     resize();
     window.addEventListener('resize', resize);
     return () => window.removeEventListener('resize', resize);
-  }, [text]);
+  }, [text, reading]);
 
   useLayoutEffect(() => {
     setPreparing(false);
@@ -117,7 +124,6 @@ export default function Composer({
   const canSend = !disabled && !locked && !preparing && !editing && (Boolean(text.trim()) || images.length > 0);
   const submit = () => {
     if (!canSend) return;
-    useComposer.getState().clear(key);
     setImageError('');
     onSend(text, images);
   };
@@ -134,20 +140,22 @@ export default function Composer({
         </div>
       )}
       {editing && (
-        <ImageCrop
-          key={`${editing.key}:${editing.index}`} title={`调整图片 ${editing.index + 1}`} bytes={editing.source}
-          maxEdge={CHAT_IMAGE_MAX_EDGE} maxBytes={CHAT_IMAGE_MAX_BYTES} initialFraming={editing.image.framing}
-          onCancel={() => setEdit(null)}
-          onApply={(output, framing) => {
-            const draft = useComposer.getState();
-            const current = draft.images[editing.key];
-            if (current?.[editing.index] === editing.image) {
-              const next = chatImageDraft(output, editing.image.original ?? editing.image.bytes, framing);
-              draft.setImages(editing.key, current.map((image, index) => index === editing.index ? next : image));
-            }
-            setEdit(null);
-          }}
-        />
+        <Deferred onCancel={() => setEdit(null)}>
+          <ImageCrop
+            key={`${editing.key}:${editing.index}`} title={`调整图片 ${editing.index + 1}`} bytes={editing.source}
+            maxEdge={CHAT_IMAGE_MAX_EDGE} maxBytes={CHAT_IMAGE_MAX_BYTES} initialFraming={editing.image.framing}
+            onCancel={() => setEdit(null)}
+            onApply={(output, framing) => {
+              const draft = useComposer.getState();
+              const current = draft.images[editing.key];
+              if (current?.[editing.index] === editing.image) {
+                const next = chatImageDraft(output, editing.image.original ?? editing.image.bytes, framing);
+                draft.setImages(editing.key, current.map((image, index) => index === editing.index ? next : image));
+              }
+              setEdit(null);
+            }}
+          />
+        </Deferred>
       )}
       {imageError && <p data-motion="status" role="alert" className="mb-2 text-[12px] text-red-600">{imageError}</p>}
       {preparing && <p data-motion="status" role="status" className="mb-2 text-[12px] text-slate-500">正在处理图片…</p>}
@@ -170,7 +178,7 @@ export default function Composer({
             disabled={disabled || locked}
             onChange={(e) => useComposer.getState().setText(key, e.target.value)}
             rows={1}
-            placeholder={summarizing ? '正在整理之前的记忆…' : streaming ? 'AI 正在回复…' : noModel ? '可先写草稿，配置模型后发送' : '开始你的第一次 AI 聊天吧'}
+            placeholder={summarizing ? '正在整理之前的记忆…' : streaming ? 'AI 正在回复…' : noModel ? '可先写草稿，配置模型后发送' : reading ? '输入回复…' : '开始你的第一次 AI 聊天吧'}
             className="max-h-[min(8rem,30dvh)] min-h-[22px] min-w-0 flex-1 resize-none overflow-y-auto bg-transparent text-[14px] leading-relaxed outline-none placeholder:text-slate-400 disabled:opacity-60"
           />
         </div>

@@ -1,9 +1,11 @@
 import { create } from 'zustand';
 import { db, newId } from '../core/storage/db';
 import { readRecentPlays, recordRecentPlay } from './useRecentPlay';
+import { useComposer } from './useComposer';
 import { CHAT_IMAGE_ASSET_PREFIX, deleteChatMessages, validateChatImages, type ChatImage } from '../core/storage/chatImages';
 import { PARTIAL_REPLY_KEY } from '../core/storage/chatCopies';
-import { sniffImageMime } from '../core/storage/image';
+import { rememberRoute, selectReplyPath } from '../core/storage/replyVersions';
+import { sniffImageMime } from '../core/storage/imageHeader';
 import type { ConfigRecord, MemoryOrigin, MemoryRecord, MessageRecord, ThinkingLevel } from '../core/storage/types';
 import {
   DEFAULT_CAPABILITY, DEFAULT_CONTEXT_LIMIT, DEFAULT_CONTEXT_MODE, DEFAULT_PARAMS,
@@ -27,7 +29,7 @@ import {
 } from '../core/providers/thinking';
 import { displayRules, loadRulesForChat, promptRules } from '../core/storage/regexRepo';
 import { applyRegexRules, stripThink, type RegexRule } from '../core/cards/regex';
-import { addSummary, deleteSummary, listSummaries, listSummaryCoverage, summariesForPath, toSummaryItems, trimSummaries } from '../core/storage/memoryStore';
+import { addSummary, deleteSummary, listSummaryCoverage, summariesForPath, toSummaryItems, trimSummaries, updateSummaryText } from '../core/storage/memoryStore';
 import { listEnabledMods } from '../core/storage/modRepo';
 import { migrateMemorySchema } from '../core/storage/migrate';
 import { adapterFor } from '../core/providers/registry';
@@ -86,6 +88,24 @@ async function resolvePromptMessages(assembled: AssembledRequest, signal: AbortS
 interface RevertInput {
   message: MessageRecord;
   images: readonly ChatImage[];
+  composerText?: string;
+}
+
+async function undoPendingInput(input: RevertInput, vars?: Record<string, string>) {
+  const target = db;
+  const { message, images, composerText } = input;
+  const chatId = message.chatId;
+  await target.transaction('rw', [target.chats, target.assets, target.messages, target.localDrafts], async () => {
+    await deleteChatMessages([message], target);
+    await target.chats.update(chatId, {
+      currentLeafId: message.parentId, updatedAt: Date.now(), ...(vars ? { vars } : {}),
+    });
+    if (composerText !== undefined) {
+      if (composerText) await target.localDrafts.put({ chatId, part: 'text', text: composerText });
+      if (images.length) await target.localDrafts.put({ chatId, part: 'images', images });
+    }
+  });
+  if (target === db && composerText !== undefined) await useComposer.getState().load(chatId);
 }
 
 // 只允许 Vitest 注入测试夹具；应用没有内置或备用模拟模型。
@@ -173,6 +193,7 @@ export interface SessionState {
   deleteChat: (chatId: string) => Promise<void>;
   deleteMessage: (messageId: string) => Promise<void>;
   removeMemory: (id: string) => Promise<void>;
+  editMemory: (id: string, text: string) => Promise<void>;
   chatId: string | null;
   messages: MessageRecord[];
   draft: string;
@@ -196,10 +217,11 @@ export interface SessionState {
   /** 上下文占用预览（HUD 用）：跑一次本地组装，不发请求 */
   preview: () => Promise<ContextPreview>;
   startFromUi: (cardId: string, prompt: string) => Promise<void>;
-  send: (text: string, images?: readonly ChatImage[]) => Promise<void>;
+  send: (text: string, images?: readonly ChatImage[], fromComposer?: boolean) => Promise<void>;
   /** 停止生成：保住已經吐出來的部分，不當成錯誤 */
   stop: () => void;
   branchTo: (messageId: string) => Promise<void>;
+  switchReply: (from: string, to: string) => Promise<boolean>;
   regenerate: () => Promise<void>;
 }
 
@@ -222,11 +244,23 @@ async function pathToLeaf(chatId: string, leafId: string | null): Promise<Messag
   const path: MessageRecord[] = [];
   let cur: MessageRecord | null = byId.get(leafId) ?? null;
   while (cur) {
-    path.unshift(cur);
+    path.push(cur);
     const parentId: string | null = cur.parentId;
     cur = parentId ? byId.get(parentId) ?? null : null;
   }
-  return path;
+  return path.reverse();
+}
+
+// 与请求组装使用同一覆盖判定：先选中当前路径，再隐藏删除标记，其他路线仍留在库中。
+async function pathMemories(chatId: string, messages: MessageRecord[]) {
+  const memories = summariesForPath(await listSummaryCoverage(chatId), messages)
+    .filter((row) => row.origin !== 'deleted');
+  return { memories, memoryCount: memories.length };
+}
+
+async function pathState(chatId: string, leafId: string | null) {
+  const messages = await pathToLeaf(chatId, leafId);
+  return { messages, ...await pathMemories(chatId, messages) };
 }
 
 function macroContext(cardName: string, persona: string) {
@@ -482,8 +516,7 @@ export const useSession = create<SessionState>((set, get) => {
       });
     }
     await trimSummaries(chatId, path);
-    const list = await listSummaries(chatId);
-    set({ memories: list, memoryCount: list.length });
+    set(await pathMemories(chatId, path));
     return picked.length;
   };
 
@@ -680,19 +713,14 @@ export const useSession = create<SessionState>((set, get) => {
       const revert = input.revertOnEmptyStop;
       if (revert) {
         // 撤回刚发的那条使用者讯息，世界线回到发送前，并把文字放回输入框
-        await deleteChatMessages([revert.message]);
-        await db.chats.update(chatId, {
-          currentLeafId: revert.message.parentId,
-          updatedAt: Date.now(),
-          vars: withPartialReply(baseVars, null),
-        });
+        await undoPendingInput(revert, withPartialReply(baseVars, null));
         set({
-          messages: await pathToLeaf(chatId, revert.message.parentId),
+          ...await pathState(chatId, revert.message.parentId),
           draft: '',
           streaming: false,
           error: null,
-          restoreInput: revert.message.raw,
-          restoreImages: revert.images,
+          restoreInput: revert.composerText === undefined ? revert.message.raw : null,
+          restoreImages: revert.composerText === undefined ? revert.images : [],
         });
       } else {
         await persistPartial(true);
@@ -703,7 +731,7 @@ export const useSession = create<SessionState>((set, get) => {
           vars: withPartialReply(baseVars, null),
         });
         set({
-          messages: await pathToLeaf(chatId, restoreLeaf),
+          ...await pathState(chatId, restoreLeaf),
           draft: '',
           streaming: false,
           error: null,
@@ -726,12 +754,9 @@ export const useSession = create<SessionState>((set, get) => {
 
     // 记忆托管不再把 AI 回复里的记忆块抓进表里 —— 窗口外的内容由摘要库接管（见 ensureSummaries）
     const freshRules = await loadRulesForChat(chatId, card);
-    const memories = await listSummaries(chatId);
     set({
-      messages: await pathToLeaf(chatId, assistantMsg.id),
+      ...await pathState(chatId, assistantMsg.id),
       regexRules: displayRules(freshRules),
-      memories,
-      memoryCount: memories.length,
       draft: '',
       streaming: false,
       error: failure,
@@ -769,16 +794,16 @@ export const useSession = create<SessionState>((set, get) => {
       if (currentAbort === controller) currentAbort = null;
       const revert = input.revertOnEmptyStop;
       if (revert) {
-        await deleteChatMessages([revert.message]);
-        await db.chats.update(chatId, { currentLeafId: revert.message.parentId, updatedAt: Date.now() });
-        set({ messages: await pathToLeaf(chatId, revert.message.parentId), draft: '', streaming: false,
-          error, restoreInput: revert.message.raw, restoreImages: revert.images });
+        await undoPendingInput(revert);
+        set({ ...await pathState(chatId, revert.message.parentId), draft: '', streaming: false,
+          error, restoreInput: revert.composerText === undefined ? revert.message.raw : null,
+          restoreImages: revert.composerText === undefined ? revert.images : [] });
       } else {
         const restoreLeaf = input.restoreLeafOnEmpty ?? parentId;
         if (input.restoreLeafOnEmpty !== undefined) {
           await db.chats.update(chatId, { currentLeafId: restoreLeaf, updatedAt: Date.now() });
         }
-        set({ messages: await pathToLeaf(chatId, restoreLeaf), draft: '', streaming: false, error });
+        set({ ...await pathState(chatId, restoreLeaf), draft: '', streaming: false, error });
       }
     };
 
@@ -993,12 +1018,13 @@ export const useSession = create<SessionState>((set, get) => {
       const thinkingLevels = availableThinkingLevels(thinkingCfg);
       const thinkingLevel = resolveThinkingLevel(thinkingCfg, readChatThinkingValue(chat.vars));
       const rules = await loadRulesForChat(chat.id, card);
-      const memories = await listSummaries(chat.id);
       if (currentAbort || target !== db) return;
       const inFlight = get().streaming || get().summarizing;
       const messages = inFlight
         ? get().messages
         : await recoverPartialReply(chat.id, await pathToLeaf(chat.id, chat.currentLeafId), chat.vars);
+      const memoryState = await pathMemories(chat.id, messages);
+      if (target === db) await useComposer.getState().load(chat.id);
       if (currentAbort || target !== db) return;
       set({
         ready: true,
@@ -1014,8 +1040,7 @@ export const useSession = create<SessionState>((set, get) => {
         messages,
         regexRules: displayRules(rules),
         cardUiHtml: card.json.ui?.entry ? findText(card, card.json.ui.entry) ?? null : null,
-        memoryCount: memories.length,
-        memories,
+        ...memoryState,
         error: null,
         draft: inFlight ? get().draft : '',
         streaming: inFlight ? get().streaming : false,
@@ -1083,7 +1108,8 @@ export const useSession = create<SessionState>((set, get) => {
     },
 
     preview: async (): Promise<ContextPreview> => {
-      const { chatId, card } = get();
+      const { chatId, card, messages } = get();
+      const composer = useComposer.getState();
       const settings = await readContextSettings();
       const empty: ContextPreview = {
         rows: [], totalTokens: 0, budget: 0, droppedHistory: 0, droppedWorldbook: 0,
@@ -1092,11 +1118,11 @@ export const useSession = create<SessionState>((set, get) => {
       };
       if (!chatId || !card) return empty;
 
-      const chat = await db.chats.get(chatId);
       const configRow = await db.configs.where('scope').equals('global').first();
-      const path = await pathToLeaf(chatId, chat?.currentLeafId ?? null);
+      // 预览只用草稿图片数量算预算，不持久化图片，也不把 AI 正在输出的文字当作玩家输入。
+      const draftIds = composer.images[chatId]?.map((_, i) => `preview:${i}`);
       const built = await buildAssembly(
-        chatId, card, path, get().draft, undefined, configRow, settings, await getActive(),
+        chatId, card, messages, composer.texts[chatId]?.trim() ?? '', draftIds, configRow, settings, await getActive(),
       );
 
       const LABELS: Record<EntrySource, string> = {
@@ -1159,11 +1185,12 @@ export const useSession = create<SessionState>((set, get) => {
       await get().send(prompt);
     },
 
-    send: async (text: string, images: readonly ChatImage[] = []) => {
+    send: async (text: string, images: readonly ChatImage[] = [], fromComposer = false) => {
       const { chatId, card, cardId } = get();
       const target = db;
       const clean = text.trim();
-      const restore = { restoreInput: clean, restoreImages: images };
+      // 输入框在消息成功落库前保持原草稿，无需跨页面暂存第二份待恢复输入。
+      const restore = fromComposer ? { restoreInput: null, restoreImages: [] } : { restoreInput: clean, restoreImages: images };
       // 压缩期间禁止发送：它要读当前上下文，中途发消息会让摘要对不上
       if (!chatId || (!clean && !images.length) || get().streaming || get().summarizing || currentAbort || !card) return;
       // 同步建立取消把手（見 streamReply 的說明）：這之後到真正串流之間還有一串 await
@@ -1203,11 +1230,15 @@ export const useSession = create<SessionState>((set, get) => {
           status: 'complete', tokensIn: 0, tokensOut: 0, model: '', createdAt: Date.now(),
           ...(assets.length ? { imageAssetIds: assets.map(({ id }) => id) } : {}),
         };
-        await db.transaction('rw', db.messages, db.chats, db.assets, async () => {
-          if (assets.length) await db.assets.bulkAdd(assets);
-          await db.messages.add(userMsg);
-          await db.chats.update(chatId, { currentLeafId: userMsg.id, updatedAt: Date.now() });
+        if (target !== db) return;
+        await target.transaction('rw', [target.messages, target.chats, target.assets, target.localDrafts], async () => {
+          if (assets.length) await target.assets.bulkAdd(assets);
+          await target.messages.add(userMsg);
+          if (!await target.chats.update(chatId, { currentLeafId: userMsg.id, updatedAt: Date.now() })) throw new Error('找不到当前对话');
+          if (fromComposer) await target.localDrafts.where('chatId').equals(chatId).delete();
         });
+        if (target !== db) return;
+        if (fromComposer) useComposer.getState().forget(chatId);
         inserted = true;
         if (cardId) await recordRecentPlay(cardId, chatId, undefined, target);
         const historyPath = await pathToLeaf(chatId, userMsg.id);
@@ -1216,7 +1247,7 @@ export const useSession = create<SessionState>((set, get) => {
 
         await runTurn({
           chatId, card, parentId: userMsg.id, userText: clean, userImageAssetIds: userMsg.imageAssetIds, before, controller,
-          revertOnEmptyStop: { message: userMsg, images },
+          revertOnEmptyStop: { message: userMsg, images, composerText: fromComposer ? text : undefined },
         });
       } catch (err) {
         set({ streaming: false, error: err instanceof Error ? err.message : String(err),
@@ -1240,7 +1271,6 @@ export const useSession = create<SessionState>((set, get) => {
       const card = await loadCardPackage(chat.cardId);
       if (!card) return;
       const rules = await loadRulesForChat(chatId, card);
-      const memories = await listSummaries(chatId);
       const activePreset = await getActive();
       const thinkingCfg = activePreset?.preset.thinking;
       const thinkingLevels = availableThinkingLevels(thinkingCfg);
@@ -1251,6 +1281,8 @@ export const useSession = create<SessionState>((set, get) => {
         await pathToLeaf(chatId, chat.currentLeafId),
         chat.vars,
       );
+      const memoryState = await pathMemories(chatId, recoveredPath);
+      if (target === db) await useComposer.getState().load(chatId);
       if (currentAbort || target !== db) return;
       set({
         ready: true, cardId: chat.cardId, card, cardName: card.json.name, chatId,
@@ -1260,8 +1292,7 @@ export const useSession = create<SessionState>((set, get) => {
         messages: recoveredPath,
         regexRules: displayRules(rules),
         cardUiHtml: card.json.ui?.entry ? findText(card, card.json.ui.entry) ?? null : null,
-        memories,
-        memoryCount: memories.length,
+        ...memoryState,
         draft: '', streaming: false, error: null,
       });
       if (trackVisit) await recordRecentPlay(chat.cardId, chatId, undefined, target);
@@ -1301,17 +1332,19 @@ export const useSession = create<SessionState>((set, get) => {
       if (currentAbort || get().streaming || get().summarizing) return;
       const target = db;
       const removed = await target.transaction('rw', [
-        target.chats, target.messages, target.assets, target.memories, target.regexScripts, target.configs,
+        target.chats, target.messages, target.assets, target.memories, target.regexScripts, target.configs, target.localDrafts,
       ], async () => {
         if (!(await target.chats.get(chatId))) return false;
         await deleteChatMessages(await target.messages.where('chatId').equals(chatId).toArray(), target);
         await target.memories.where('chatId').equals(chatId).delete();
+        await target.localDrafts.where('chatId').equals(chatId).delete();
         await target.regexScripts.where('chatId').equals(chatId).filter((r) => r.scope === 'chat').delete();
         await target.configs.where('refId').equals(chatId).filter((c) => c.scope === 'chat').delete();
         await target.chats.delete(chatId);
         return true;
       });
       if (!removed || target !== db) return;
+      useComposer.getState().forget(chatId);
       const { chatId: current, cardId: cid } = get();
       if (current !== chatId || !cid) return;
       const rest = (await target.chats.where('cardId').equals(cid).toArray())
@@ -1321,15 +1354,8 @@ export const useSession = create<SessionState>((set, get) => {
         await get().openChat(rest[0].id);
         return;
       }
-      const card = await loadCardPackage(cid);
-      if (target !== db || get().chatId !== chatId) return;
-      const id = newId('chat_');
-      await target.chats.add({
-        id, cardId: cid, title: card?.json.name ?? '对话', vars: {}, promptSnapshot: '',
-        providerId: null, modelPresetId: null, currentLeafId: null,
-        createdAt: Date.now(), updatedAt: Date.now(), archived: 0,
-      });
-      if (target === db && get().chatId === chatId) await get().openChat(id);
+      // 与正常打开卡片共用开场白、当前叶子和最近游玩记录的初始化。
+      await get().openCard(cid);
     },
 
     deleteMessage: async (messageId: string) => {
@@ -1357,16 +1383,50 @@ export const useSession = create<SessionState>((set, get) => {
         await database.chats.update(chatId, { currentLeafId: newLeaf, updatedAt: Date.now() });
       });
       if (database !== db || get().chatId !== chatId) return;
-      const messages = await pathToLeaf(chatId, newLeaf);
-      if (database === db && get().chatId === chatId) set({ messages });
+      const next = await pathState(chatId, newLeaf);
+      if (database === db && get().chatId === chatId) set(next);
+    },
+
+    editMemory: async (id, text) => {
+      const { chatId, memories, streaming, summarizing } = get();
+      if (!chatId || streaming || summarizing || !memories.some((row) => row.id === id)) {
+        throw new Error('当前无法修改这条摘要，请稍后重试。');
+      }
+      const target = db;
+      const updated = await updateSummaryText(id, text);
+      if (target !== db || get().chatId !== chatId) return;
+      set((state) => ({ memories: state.memories.map((row) => row.id === id ? updated : row) }));
     },
 
     removeMemory: async (id: string) => {
-      await deleteSummary(id);
-      const { chatId } = get();
+      const target = db;
+      const { chatId, messages } = get();
       if (!chatId) return;
-      const memories = await listSummaries(chatId);
-      set({ memories, memoryCount: memories.length });
+      await deleteSummary(id);
+      if (target !== db || get().chatId !== chatId) return;
+      const next = await pathMemories(chatId, messages);
+      if (target === db && get().messages === messages) set(next);
+    },
+
+    switchReply: async (from, to) => {
+      const { chatId, messages, streaming, summarizing } = get();
+      const leaf = messages.at(-1);
+      if (!chatId || !leaf || streaming || summarizing || currentAbort) return false;
+      const target = db;
+      const guard = new AbortController();
+      currentAbort = guard;
+      try {
+        const state = await target.transaction('rw', [target.messages, target.chats, target.syncState, target.memories], async () => {
+          const path = await selectReplyPath(target, chatId, leaf.id, from, to);
+          if (target !== db || guard.signal.aborted) throw new Error('对话已切换。');
+          return { messages: path, ...await pathMemories(chatId, path) };
+        });
+        if (target !== db || get().chatId !== chatId || guard.signal.aborted) return false;
+        set({ ...state, error: null });
+        return true;
+      } finally {
+        if (currentAbort === guard) currentAbort = null;
+      }
     },
 
     /**
@@ -1374,7 +1434,7 @@ export const useSession = create<SessionState>((set, get) => {
      * 独立对话分支用 copyConversation，不经这里发模型请求。
      */
     branchTo: async (messageId: string) => {
-      const { chatId, card, messages } = get();
+      const { chatId, card, messages, memories } = get();
       if (!chatId || !card || get().streaming || get().summarizing || currentAbort) return;
       const controller = new AbortController();
       currentAbort = controller;
@@ -1387,8 +1447,10 @@ export const useSession = create<SessionState>((set, get) => {
           set({ streaming: false, error: '找不到可重新生成的用户消息。' });
           return;
         }
+        const previous = messages.find((row) => row.parentId === messageId && row.role === 'assistant');
+        if (previous && oldLeaf) await rememberRoute(db, previous, oldLeaf);
         await db.chats.update(chatId, { currentLeafId: messageId, updatedAt: Date.now() });
-        set({ messages: path, error: null });
+        set({ messages: path, ...await pathMemories(chatId, path), error: null });
         await runTurn({
           chatId,
           card,
@@ -1401,42 +1463,16 @@ export const useSession = create<SessionState>((set, get) => {
         });
       } catch (err) {
         await db.chats.update(chatId, { currentLeafId: oldLeaf, updatedAt: Date.now() }).catch(() => undefined);
-        set({ messages, streaming: false, error: err instanceof Error ? err.message : String(err) });
+        set({ messages, memories, memoryCount: memories.length, streaming: false, error: err instanceof Error ? err.message : String(err) });
       } finally {
         if (currentAbort === controller) currentAbort = null;
       }
     },
 
     regenerate: async () => {
-      const { chatId, messages, streaming, summarizing, card } = get();
-      if (!chatId || streaming || summarizing || currentAbort || messages.length < 1 || !card) return;
-      const lastUser = [...messages].reverse().find((m) => m.role === 'user');
-      if (!lastUser) return;
-      const controller = new AbortController();
-      currentAbort = controller;
-      const oldLeaf = messages[messages.length - 1]?.id ?? null;
-      set({ draft: '', streaming: true, error: null });
-      try {
-        await db.chats.update(chatId, { currentLeafId: lastUser.id, updatedAt: Date.now() });
-        // 重新生成直接挂在同一则使用者讯息下，不重复插入用户讯息。
-        const historyPath = await pathToLeaf(chatId, lastUser.parentId);
-        set({ messages: [...historyPath, lastUser], draft: '', streaming: true, error: null });
-        await runTurn({
-          chatId,
-          card,
-          parentId: lastUser.id,
-          userText: lastUser.raw,
-          userImageAssetIds: lastUser.imageAssetIds,
-          before: historyPath,
-          controller,
-          restoreLeafOnEmpty: oldLeaf,
-        });
-      } catch (err) {
-        await db.chats.update(chatId, { currentLeafId: oldLeaf, updatedAt: Date.now() }).catch(() => undefined);
-        set({ messages, streaming: false, error: err instanceof Error ? err.message : String(err) });
-      } finally {
-        if (currentAbort === controller) currentAbort = null;
-      }
+      // 末轮重试与指定轮次走同一路径，停止时一并还原原来的消息和记忆。
+      const lastUser = [...get().messages].reverse().find((m) => m.role === 'user');
+      if (lastUser) await get().branchTo(lastUser.id);
     },
   };
 });

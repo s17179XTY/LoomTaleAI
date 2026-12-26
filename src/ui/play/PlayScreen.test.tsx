@@ -6,6 +6,10 @@ import { createMockAdapter, mockReplyFor } from '../../test/mockAdapter';
 import { setAdapter, useSession } from '../../state/useSession';
 import type { ProviderAdapter, StreamEvent } from '../../core/providers/types';
 import { useComposer } from '../../state/useComposer';
+import { addSummary } from '../../core/storage/memoryStore';
+import { saveCardPackage } from '../../core/storage/cardRepo';
+import { seedPackage } from '../../core/storage/seedPackage';
+import { ESTIMATED_TOKENS_PER_IMAGE } from '../../core/assembler/budget';
 
 function abortError(): Error {
   return Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -39,7 +43,7 @@ beforeEach(async () => {
     ready: false, cardName: '', chatId: null, messages: [], draft: '', streaming: false, error: null,
   });
   setAdapter(createMockAdapter(mockReplyFor('测试', '演示卡'), { chunkSize: 500, delayMs: 0 }));
-  useComposer.setState({ texts: {} });
+  useComposer.setState({ texts: {}, images: {} });
 });
 
 afterEach(async () => {
@@ -56,6 +60,239 @@ afterEach(async () => {
 });
 
 describe('游玩页', () => {
+  const photo = { mime: 'image/png' as const, bytes: Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10).buffer };
+
+  async function enterReader() {
+    setAdapter(createMockAdapter('渡轮离开了。\n\n雨还在下。', { chunkSize: 100, delayMs: 0 }));
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    expect(screen.queryByRole('button', { name: '沉浸阅读' })).toBeNull();
+    await act(() => useSession.getState().send('我接过信。'));
+    const original = screen.getByRole('textbox');
+    fireEvent.change(original, { target: { value: '我要打开信封。' } });
+    fireEvent.click(screen.getByRole('button', { name: '沉浸阅读' }));
+    return original;
+  }
+
+  it('沉浸阅读：轻触显隐同一输入框，保留草稿并在阅读中发送，不唤起消息操作', async () => {
+    const box = await enterReader();
+    expect(screen.queryByRole('textbox')).toBeNull();
+    fireEvent.click(screen.getByText('渡轮离开了。'));
+    expect(screen.getByRole('textbox')).toBe(box);
+    expect(screen.queryByRole('group', { name: '消息操作' })).toBeNull();
+    fireEvent.click(screen.getByText('我接过信。'));
+    expect(screen.queryByRole('textbox')).toBeNull();
+    fireEvent.click(screen.getByTestId('message-scroll'));
+    expect(screen.getByDisplayValue('我要打开信封。')).toBe(box);
+    fireEvent.click(screen.getByText('发送'));
+    await screen.findByText('我要打开信封。');
+    await waitFor(() => expect(useSession.getState().streaming).toBe(false));
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(useSession.getState().messages).toHaveLength(4);
+    fireEvent.click(screen.getByText('我要打开信封。'));
+    fireEvent.click(screen.getByRole('button', { name: '返回聊天' }));
+    expect(screen.getByRole('textbox')).toBe(box);
+    fireEvent.click(screen.getByText('我接过信。'));
+    expect(screen.getByRole('group', { name: '消息操作' })).toBeTruthy();
+  });
+
+  it('沉浸阅读：调整与还原排版不改原文，停止生成仍能继续编辑', async () => {
+    await enterReader();
+    const original = useSession.getState().messages.map((m) => m.raw);
+    fireEvent.click(screen.getByTestId('message-scroll'));
+    fireEvent.click(screen.getByRole('button', { name: '阅读设置' }));
+    const dialog = screen.getByRole('dialog', { name: '阅读设置' });
+    const size = within(dialog).getByRole('slider', { name: '字体大小' }) as HTMLInputElement;
+    fireEvent.change(size, { target: { value: '22' } });
+    expect(size.value).toBe('22');
+    fireEvent.click(within(dialog).getByLabelText('显示头像'));
+    fireEvent.click(within(dialog).getByLabelText('显示聊天气泡'));
+    fireEvent.click(within(dialog).getByText('还原'));
+    expect(size.value).toBe('18');
+    fireEvent.click(within(dialog).getByText('完成'));
+    setAdapter(hangingAdapter(''));
+    fireEvent.click(screen.getByText('发送'));
+    await screen.findByText('我要打开信封。');
+    fireEvent.click(screen.getByRole('button', { name: '停止' }));
+    await waitFor(() => expect(useSession.getState().streaming).toBe(false));
+    expect(useSession.getState().messages.map((m) => m.raw)).toEqual(original);
+    if (!screen.queryByRole('textbox')) fireEvent.click(screen.getByTestId('message-scroll'));
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('我要打开信封。');
+  });
+
+  it('重新打开恢复本机图文草稿和取景，不进入素材库，手动清空不会复活', async () => {
+    await useSession.getState().init();
+    const id = useSession.getState().chatId!;
+    const assets = await db.assets.count();
+    const image = { ...photo, original: photo.bytes, framing: { zoom: 2, x: .2, y: .6 } };
+    useComposer.getState().setImages(id, [image]);
+    useComposer.getState().setText(id, '没写完');
+    useComposer.getState().setText(id, '没写完的行动');
+    await useSession.getState().newChat();
+    expect(useComposer.getState().texts[useSession.getState().chatId!]).toBeUndefined();
+    useComposer.setState({ texts: {}, images: {} });
+    await useSession.getState().openChat(id);
+    expect(useComposer.getState().texts[id]).toBe('没写完的行动');
+    expect(useComposer.getState().images[id]).toEqual([image]);
+    expect(await db.assets.count()).toBe(assets);
+    expect(await db.messages.count()).toBe(0);
+    useComposer.getState().setText(id, '');
+    useComposer.getState().setImages(id, []);
+    useComposer.setState({ texts: {}, images: {} });
+    await useSession.getState().openChat(id);
+    expect(useComposer.getState().texts[id]).toBeUndefined();
+    expect(useComposer.getState().images[id]).toBeUndefined();
+    expect(await db.localDrafts.where('chatId').equals(id).count()).toBe(0);
+  });
+
+  it('首字前停止后刷新仍可续写；正式发送后重开不再显示旧草稿', async () => {
+    setAdapter(hangingAdapter(''));
+    const page = render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    const id = useSession.getState().chatId!;
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '晚点再发' } });
+    fireEvent.click(screen.getByText('发送'));
+    await screen.findByText('晚点再发');
+    fireEvent.click(screen.getByTestId('composer-stop'));
+    await waitFor(() => expect(useSession.getState().streaming).toBe(false));
+    page.unmount();
+    useComposer.setState({ texts: {}, images: {} });
+    useSession.getState().reset();
+    render(<PlayScreen />);
+    await screen.findByDisplayValue('晚点再发');
+    setAdapter(createMockAdapter('到了', { delayMs: 0 }));
+    fireEvent.click(screen.getByText('发送'));
+    await screen.findByText('到了');
+    await waitFor(() => expect(useSession.getState().streaming).toBe(false));
+    await act(() => useSession.getState().openChat(id));
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it('左右切换同轮回复保留各自后续和记忆，重开不重发', async () => {
+    const row = await openMemory();
+    fireEvent.click(screen.getByText('关闭'));
+    const model = createMockAdapter('另一艘船', { chunkSize: 100, delayMs: 0 });
+    const calls = vi.spyOn(model, 'streamChat');
+    setAdapter(model);
+    await act(() => useSession.getState().send('老路线的后续'));
+    const oldLeaf = useSession.getState().messages.at(-1)!.id;
+    await act(() => useSession.getState().branchTo(row.fromMessageId!));
+    const alt = useSession.getState().messages.at(-1)!;
+    await act(() => useSession.getState().send('新路线的后续'));
+    const newLeaf = useSession.getState().messages.at(-1)!.id;
+    calls.mockClear();
+    fireEvent.click(screen.getAllByText('另一艘船')[0]);
+    fireEvent.click(await screen.findByRole('button', { name: '上一个回复版本' }));
+    await screen.findByText('老路线的后续');
+    expect(useSession.getState().messages.at(-1)?.id).toBe(oldLeaf);
+    expect(useSession.getState().memories.map((m) => m.id)).toEqual([row.id]);
+    expect((await db.chats.get(alt.chatId))?.currentLeafId).toBe(oldLeaf);
+    fireEvent.click(await screen.findByRole('button', { name: '下一个回复版本' }));
+    await screen.findByText('新路线的后续');
+    await act(() => useSession.getState().openChat(alt.chatId));
+    expect(useSession.getState().messages.at(-1)?.id).toBe(newLeaf);
+    expect(useSession.getState().memories).toHaveLength(0);
+    expect(calls).not.toHaveBeenCalled();
+    expect(await db.messages.count()).toBe(7);
+  });
+
+  it('点剧情选项后首字前停止，不覆盖正在写的图文草稿', async () => {
+    render(<PlayScreen />);
+    await waitFor(() => expect(useSession.getState().ready).toBe(true));
+    await act(() => useSession.getState().send('你好'));
+    const id = useSession.getState().chatId!;
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '我想自己写的行动' } });
+    act(() => useComposer.getState().setImages(id, [photo]));
+    setAdapter(hangingAdapter(''));
+    fireEvent.click(screen.getByText(/逼近一步/));
+    fireEvent.click(await screen.findByTestId('composer-stop'));
+    await waitFor(() => expect(useSession.getState().streaming).toBe(false));
+    expect(useComposer.getState().texts[id]).toBe('我想自己写的行动');
+    expect(useComposer.getState().images[id]).toEqual([photo]);
+    expect(useSession.getState().messages).toHaveLength(2);
+  });
+
+  it('上下文预览统计本对话未发送的图文，不把模型的流式回复当成本轮输入', async () => {
+    await useSession.getState().init();
+    const id = useSession.getState().chatId!;
+    useComposer.getState().setText(id, '去码头');
+    useComposer.getState().setImages(id, [photo]);
+    const input = async () => (await useSession.getState().preview()).rows.find((r) => r.label === '本轮输入');
+    expect((await input())?.tokens).toBe(3 + ESTIMATED_TOKENS_PER_IMAGE);
+    await useSession.getState().newChat();
+    useSession.setState({ draft: '模型正在回答' });
+    expect(await input()).toBeUndefined();
+    expect(await db.messages.count()).toBe(0);
+  });
+
+  it('删掉最后一个对话后，新对话如常显示卡片开场白并释放旧草稿', async () => {
+    const card = seedPackage();
+    card.json.firstMessage = '船已经靠岸。';
+    await useSession.getState().openCard(await saveCardPackage(card));
+    const id = useSession.getState().chatId!;
+    useComposer.getState().setText(id, '离开');
+    useComposer.getState().setImages(id, [photo]);
+    await useSession.getState().deleteChat(id);
+    const replacement = useSession.getState();
+    expect(replacement.chatId).not.toBe(id);
+    expect(replacement.messages.map((m) => m.raw)).toEqual(['船已经靠岸。']);
+    expect((await db.chats.get(replacement.chatId!))?.currentLeafId).toBe(replacement.messages[0].id);
+    expect(useComposer.getState().texts[id]).toBeUndefined();
+    expect(useComposer.getState().images[id]).toBeUndefined();
+    expect(await db.localDrafts.where('chatId').equals(id).count()).toBe(0);
+  });
+
+  async function openMemory() {
+    await useSession.getState().init();
+    await useSession.getState().send('登船');
+    const { messages, chatId } = useSession.getState();
+    const row = await addSummary({ chatId: chatId!, origin: 'model', text: '旧剧情', assistantText: '旧剧情',
+      dateLabel: '01-01', fromMessageId: messages[0].id, toMessageId: messages[1].id, messageCount: 2 });
+    await useSession.getState().openChat(chatId!);
+    render(<PlayScreen />);
+    fireEvent.click(screen.getByTestId('play-menu'));
+    fireEvent.click(await screen.findByRole('button', { name: /^记忆/ }));
+    await screen.findByText('旧剧情');
+    return row;
+  }
+
+  it('修正记忆后立即显示新内容，再编辑和后续摘要不会读到旧叙事', async () => {
+    const row = await openMemory();
+    fireEvent.click(screen.getByText('编辑'));
+    fireEvent.change(screen.getByDisplayValue('旧剧情'), { target: { value: '我们在码头相遇' } });
+    fireEvent.click(screen.getByText('保存'));
+    await waitFor(() => expect(screen.queryByText('保存')).toBeNull());
+    expect(useSession.getState().memories[0].text).toBe('我们在码头相遇');
+    expect((await db.memories.get(row.id))?.assistantText).not.toBe('旧剧情');
+    fireEvent.click(screen.getByText('编辑'));
+    expect(screen.getByDisplayValue('我们在码头相遇')).toBeTruthy();
+  });
+
+  it('重新生成后记忆库不显示旧路线的摘要，也不删除旧记录', async () => {
+    const row = await openMemory();
+    fireEvent.click(screen.getByText('关闭'));
+    await act(() => useSession.getState().branchTo(row.fromMessageId!));
+    fireEvent.click(screen.getByTestId('play-menu'));
+    fireEvent.click(await screen.findByRole('button', { name: /^记忆/ }));
+    expect(screen.queryByText('旧剧情')).toBeNull();
+    expect((await db.memories.get(row.id))?.text).toBe('旧剧情');
+  });
+
+  it('重新生成出字前停止，原来的路线和记忆一同恢复', async () => {
+    const row = await openMemory();
+    fireEvent.click(screen.getByText('关闭'));
+    setAdapter(hangingAdapter(''));
+    let done: Promise<void>;
+    act(() => { done = useSession.getState().regenerate(); });
+    await waitFor(() => expect(useSession.getState().memoryCount).toBe(0));
+    await act(async () => {
+      useSession.getState().stop();
+      await done;
+    });
+    expect(useSession.getState().messages.at(-1)?.id).toBe(row.toMessageId);
+    expect(useSession.getState().memories.map((m) => m.id)).toEqual([row.id]);
+  });
+
   it('未配置模型时提供直达设置的入口，切换前可继续写草稿', async () => {
     render(<PlayScreen />);
     await waitFor(() => expect(useSession.getState().ready).toBe(true));

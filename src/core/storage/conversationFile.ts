@@ -1,6 +1,6 @@
 import { checkConversation, insertConversation, PARTIAL_REPLY_KEY, readConversation, type ConversationSnapshot } from './chatCopies';
 import { db } from './db';
-import { sniffImageMime } from './image';
+import { sniffImageMime } from './imageHeader';
 import type { AssetRecord, ChatRecord, ConfigRecord, MemoryRecord, MessageRecord, RegexScriptRecord } from './types';
 import { fromBase64Url, toBase64Url } from '../sync/bytes';
 

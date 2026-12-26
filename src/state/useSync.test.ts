@@ -52,8 +52,11 @@ describe('useSync', () => {
 
   it('register：未登入期間的本地資料會被帶進新帳號庫（匿名庫認領）', async () => {
     await db.settings.put({ key: 'before', value: '1' });
+    await db.localDrafts.put({ chatId: 'draft-test', part: 'text', text: '未发出的开场' });
     await useSync.getState().register({ username: 'alice', inviteCode: INVITE, password: 'pw-123', ...seams() });
     expect((await db.settings.get('before'))?.value).toBe('1');
+    expect(await db.localDrafts.get(['draft-test', 'text'])).toMatchObject({ text: '未发出的开场' });
+    expect(await db.syncOutbox.count()).toBe(0);
   });
 
   it('register：帳號名重複時狀態變 error 並給人話', async () => {

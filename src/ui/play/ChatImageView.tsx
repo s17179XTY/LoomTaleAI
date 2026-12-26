@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { liveQuery } from 'dexie';
 import { db } from '../../core/storage/db';
-import { sniffImageMime } from '../../core/storage/image';
+import { sniffImageMime } from '../../core/storage/imageHeader';
 
 export function useChatImageUrl(bytes: ArrayBuffer | undefined, mime: string | undefined): string | null {
   const [url, setUrl] = useState<string | null>(null);

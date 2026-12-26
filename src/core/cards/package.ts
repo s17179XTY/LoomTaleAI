@@ -1,6 +1,6 @@
 import { strToU8, strFromU8, Inflate, zipSync } from 'fflate';
 import { parseCardJson, serializeCardJson, type DshCardJson } from './spec';
-import { sniffImageMime } from '../storage/image';
+import { sniffImageMime } from '../storage/imageHeader';
 import { crc32 } from './crc32';
 
 export interface PackageTextFile { path: string; text: string; }

@@ -9,31 +9,14 @@
  */
 import { crc32 } from '../cards/crc32';
 
-export const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
-export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
-
-/** 原文件体积上限（压缩前）。手机照片动辄 3–8 MB，卡太小会让人以为「上传不了」 */
-export const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
-/** 最长边上限（防解压炸弹） */
-export const IMAGE_MAX_EDGE = 4096;
+import { IMAGE_MAX_BYTES, IMAGE_MAX_EDGE, sniffImageMime, ascii, type AllowedImageMime } from './imageHeader';
+export { ALLOWED_IMAGE_MIMES, IMAGE_MAX_BYTES, IMAGE_MAX_EDGE, sniffImageMime, type AllowedImageMime } from './imageHeader';
 /** 1920×1920 以 RGBA 导出为 PNG，仍可容纳在卡包的 16 MiB 单文件上限内。 */
 export const COVER_MAX_EDGE = 1920;
 export const AVATAR_MAX_EDGE = 512;
 /** 同步上传限制的是 8 MiB 的加密 blob；为 IV、GCM 标签和格式头预留空间。 */
 const CARD_IMAGE_MAX_BYTES = 8 * 1024 * 1024 - 64;
 
-function ascii(bytes: Uint8Array, start: number, len: number): string {
-  return String.fromCharCode(...Array.from(bytes.subarray(start, start + len)));
-}
-
-/** 只看文件头判断真实类型；认不出来就回 null（= 拒绝） */
-export function sniffImageMime(bytes: Uint8Array): AllowedImageMime | null {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && ascii(bytes, 1, 3) === 'PNG') return 'image/png';
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
-  if (bytes.length >= 6 && (ascii(bytes, 0, 6) === 'GIF87a' || ascii(bytes, 0, 6) === 'GIF89a')) return 'image/gif';
-  if (bytes.length >= 12 && ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP') return 'image/webp';
-  return null;
-}
 
 export function isSvgLike(bytes: Uint8Array): boolean {
   const head = ascii(bytes, 0, Math.min(bytes.length, 256)).toLowerCase();

@@ -1,8 +1,6 @@
 import { db } from './db';
-import {
-  IMAGE_MAX_BYTES, openCardImage, renderCardImage, sniffImageMime,
-  type AllowedImageMime, type CompressedImage, type ImageFraming,
-} from './image';
+import { IMAGE_MAX_BYTES, sniffImageMime, type AllowedImageMime } from './imageHeader';
+import type { CompressedImage, ImageFraming } from './image';
 import type { MessageRecord } from './types';
 
 export const CHAT_IMAGE_ASSET_PREFIX = 'msgimg_';
@@ -15,7 +13,7 @@ export interface ChatImage {
   bytes: ArrayBuffer;
 }
 
-/** 原图与取景只存在于发送前草稿；数据库和模型只接收渲染过的 bytes。 */
+/** 原图与取景只存在于本机草稿；消息素材库和模型只接收渲染过的 bytes。 */
 export interface ChatImageDraft extends ChatImage {
   original?: ArrayBuffer;
   framing?: ImageFraming;
@@ -27,6 +25,7 @@ export function chatImageDraft(image: CompressedImage, original: ArrayBuffer, fr
 
 export async function prepareChatImage(file: File): Promise<ChatImageDraft> {
   if (file.size > IMAGE_MAX_BYTES) throw new Error('单张原图不能超过 10 MB。');
+  const { openCardImage, renderCardImage } = await import('./image');
   const original = await file.arrayBuffer();
   const source = await openCardImage(new Uint8Array(original));
   try {

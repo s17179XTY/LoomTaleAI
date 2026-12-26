@@ -1,6 +1,5 @@
 import { db, currentDbName, DEFAULT_DB_NAME, type DshDB } from './db';
 import { saveCardPackage } from './cardRepo';
-import { seedPackage } from './seedPackage';
 
 /** 記憶托管開關（settings 表）。'0' = 關，其餘視為開。 */
 export const MEMORY_ENABLED_KEY = 'memoryEnabled';
@@ -38,6 +37,9 @@ export async function resetSettings(): Promise<ResetSettingsResult> {
 
 /** 恢復內置示範卡：無條件用目前的卡片包覆蓋（版本升級時也走同一條路） */
 export async function resetDefaultCards(): Promise<string> {
+  const target = db;
+  const { seedPackage } = await import('./seedPackage');
+  if (target !== db) throw new Error('本机资料已切换，请重新打开卡片。');
   return saveCardPackage(seedPackage());
 }
 

@@ -1,6 +1,6 @@
 import type { PackageAsset } from './package';
 import { BUILTIN_COVER_SVG } from './builtinCover';
-import { IMAGE_MAX_BYTES, IMAGE_MAX_EDGE, sniffImageMime } from '../storage/image';
+import { IMAGE_MAX_BYTES, IMAGE_MAX_EDGE, sniffImageMime } from '../storage/imageHeader';
 
 /** 把卡片实际封面转为 PNG；不能转时抛错，避免静默导出空白图。 */
 export async function coverImageToPng(asset: PackageAsset): Promise<Uint8Array> {

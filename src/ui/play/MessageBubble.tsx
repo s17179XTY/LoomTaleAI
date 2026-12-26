@@ -8,6 +8,7 @@ import ChatActionIcon from './ChatActionIcon';
 import ChatActionDisclosure from './ChatActionDisclosure';
 
 export interface MessageActions {
+  versions?: { ids: string[]; current: number; select: (id: string) => void };
   onRegenerate?: () => void;
   onBranch?: () => void;
   onDelete?: () => void;
@@ -18,6 +19,7 @@ export interface MessageActions {
 const actionClass = 'inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-slate-500 active:bg-black/5 disabled:opacity-40';
 
 function MessageActionRow({ id, actions, open }: { id: string; actions: MessageActions; open: boolean }) {
+  const versions = actions.versions;
   const buttons = [
     ['branch', '分支', actions.onBranch],
     ['copy', '复制文字', actions.onCopy],
@@ -25,7 +27,24 @@ function MessageActionRow({ id, actions, open }: { id: string; actions: MessageA
     ['delete', '删除消息', actions.onDelete],
   ] as const;
   return (
-    <ChatActionDisclosure id={id} label="消息操作" open={open} className="flex items-center px-1 py-1">
+    <ChatActionDisclosure id={id} label="消息操作" open={open} className="flex flex-wrap items-center px-1 py-1">
+      {versions && (
+        <div className="flex shrink-0 items-center text-[12px] tabular-nums text-slate-500">
+          <button type="button" data-motion="press" aria-label="上一个回复版本" tabIndex={open ? 0 : -1}
+            className="flex h-11 w-9 items-center justify-center rounded-full disabled:opacity-30"
+            disabled={actions.locked || versions.current === 0}
+            onClick={open ? () => versions.select(versions.ids[versions.current - 1]) : undefined}>
+            <ChatActionIcon name="previous" />
+          </button>
+          <span aria-live="polite">{versions.current + 1}/{versions.ids.length}</span>
+          <button type="button" data-motion="press" aria-label="下一个回复版本" tabIndex={open ? 0 : -1}
+            className="flex h-11 w-9 items-center justify-center rounded-full disabled:opacity-30"
+            disabled={actions.locked || versions.current === versions.ids.length - 1}
+            onClick={open ? () => versions.select(versions.ids[versions.current + 1]) : undefined}>
+            <ChatActionIcon name="next" />
+          </button>
+        </div>
+      )}
       {buttons.map(([icon, label, run]) => run && (
         <button key={icon} type="button" data-motion="press" aria-label={label} className={actionClass}
           disabled={icon !== 'copy' && actions.locked} tabIndex={open ? 0 : -1} onClick={open ? run : undefined}>
@@ -38,7 +57,7 @@ function MessageActionRow({ id, actions, open }: { id: string; actions: MessageA
 
 export default function MessageBubble({
   role, raw, onOption, showOptions, streaming, rules, actions, actionsOpen = false, onToggleActions,
-  avatarText, avatarUrl, imageAssetIds, animateIn,
+  avatarText, avatarUrl, imageAssetIds, animateIn, reading,
 }: {
   role: 'user' | 'assistant';
   raw: string;
@@ -47,6 +66,7 @@ export default function MessageBubble({
   showOptions: boolean;
   streaming?: boolean;
   animateIn?: boolean;
+  reading?: boolean;
   rules?: RegexRule[];
   actions?: MessageActions;
   actionsOpen?: boolean;
@@ -82,7 +102,7 @@ export default function MessageBubble({
 
   if (role === 'user') {
     return (
-      <div data-motion={animateIn ? 'message' : undefined} onKeyDown={closeWithEscape}
+      <div data-reading-turn="user" data-motion={animateIn ? 'message' : undefined} onKeyDown={closeWithEscape}
         className="flex items-start justify-end gap-2 px-3 py-2">
         <div className="flex max-w-[78%] flex-col items-end">
           <div
@@ -105,7 +125,7 @@ export default function MessageBubble({
   }
 
   return (
-    <div data-motion={animateIn ? 'message' : undefined} onKeyDown={closeWithEscape}
+    <div data-reading-turn="assistant" data-motion={animateIn ? 'message' : undefined} onKeyDown={closeWithEscape}
       className="flex items-start gap-2 px-3 py-2">
       <div className="dsh-avatar overflow-hidden">
         {avatarUrl ? <img src={avatarUrl} alt="" className="h-full w-full object-cover" /> : (avatarText || 'AI')}
@@ -137,6 +157,8 @@ export default function MessageBubble({
               ) : null;
             }
             if (b.kind === 'text') {
+              if (reading) return b.text.split(/\n{2,}/).map((para, n) =>
+                <span key={i + ':' + n} className="reading-paragraph block whitespace-pre-wrap">{para}</span>);
               // 純文字走 React 自己的跳脫，不碰 dangerouslySetInnerHTML
               return <span key={i} className="block whitespace-pre-wrap">{b.text}</span>;
             }

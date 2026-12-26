@@ -10,6 +10,24 @@ beforeEach(async () => {
 });
 
 describe('outbox 收斂點', () => {
+  it('未发出的图文草稿不进同步、素材库或全量备份，切换账号保持隔离', async () => {
+    const { db } = await import('../storage/db');
+    const { exportAll } = await import('../storage/backup');
+    const { useComposer } = await import('../../state/useComposer');
+    useComposer.getState().setText('local-chat', 'draft-only-f77');
+    useComposer.getState().setImages('local-chat', [{ mime: 'image/png', bytes: new ArrayBuffer(12) }]);
+    expect(await db.localDrafts.count()).toBe(2);
+    expect(await pendingCount()).toBe(0);
+    expect(await db.assets.count()).toBe(0);
+    const backup = new TextDecoder().decode(await exportAll());
+    expect(backup).not.toContain('draft-only-f77');
+    expect(backup).not.toContain('localDrafts');
+    useComposer.setState({ texts: {}, images: {} });
+    await switchDatabase(db.name + '-other');
+    await useComposer.getState().load('local-chat');
+    expect(useComposer.getState().texts['local-chat']).toBeUndefined();
+    expect(useComposer.getState().images['local-chat']).toBeUndefined();
+  });
   it('任何寫入都會留下一筆待推送', async () => {
     const { db } = await import('../storage/db');
     await db.chats.put({

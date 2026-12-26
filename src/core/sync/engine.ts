@@ -261,7 +261,7 @@ export async function applyRemoteRecord(
   const isChatImage = kind === 'assetMeta' && record.id.startsWith(CHAT_IMAGE_ASSET_PREFIX);
 
   if (record.deleted) {
-    return applyWithoutOutbox(db, [table.name, 'syncOutbox', 'syncRev', 'blobState'], async () => {
+    return applyWithoutOutbox(db, [table.name, 'syncOutbox', 'syncRev', 'blobState', ...(kind === 'chat' ? ['localDrafts'] : [])], async () => {
       if (await db.syncOutbox.get(key)) return 'skipped';
       if (kind === 'cardFile' || kind === 'cardUiState') {
         const at = record.id.indexOf(':');
@@ -270,6 +270,7 @@ export async function applyRemoteRecord(
         await table.delete(record.id);
       }
       if (isChatImage) await db.blobState.delete('chat-image:' + record.id);
+      if (kind === 'chat') await db.localDrafts.where('chatId').equals(record.id).delete();
       await db.syncRev.delete(key);
       return 'deleted';
     });

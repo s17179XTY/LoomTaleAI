@@ -121,6 +121,16 @@ describe('摘要库', () => {
     expect(await listSummaries('c1')).toHaveLength(0);
   });
 
+  it('整段修改不静默截断，也不能覆盖删除标记', async () => {
+    const row = await add(1);
+    await expect(updateSummaryText(row.id, ' ')).rejects.toThrow('不能为空');
+    await expect(updateSummaryText(row.id, '甲'.repeat(3000))).rejects.toThrow('过长');
+    expect((await db.memories.get(row.id))?.text).toBe(row.text);
+    await deleteSummary(row.id);
+    await expect(updateSummaryText(row.id, '过期的修改')).rejects.toThrow('已不存在');
+    expect(await db.memories.get(row.id)).toMatchObject({ origin: 'deleted', text: '' });
+  });
+
   it('不同会话的摘要互不影响', async () => {
     await add(1);
     await addSummary({ chatId: 'c2', text: 'x', dateLabel: '10-01', origin: 'model' });
